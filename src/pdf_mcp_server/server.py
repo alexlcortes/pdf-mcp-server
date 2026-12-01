@@ -40,21 +40,35 @@ def list_pdfs() -> str:
 
 
 @mcp.tool()
-def search_pdf(document: str, query: str, max_results: int = 8) -> list[dict]:
-    """Semantically search a PDF for chunks of text relevant to a query.
+def search_pdf(
+    query: str,
+    document: str | list[str] | None = None,
+    max_results: int = 8,
+) -> dict:
+    """Semantically search PDF text for passages relevant to a query: one
+    document, several, or every PDF at once, ranked together.
 
     Args:
-        document: Document id as returned by list_pdfs (filename without .pdf).
         query: Natural-language question or keywords to search for.
+        document: A document id as returned by list_pdfs (filename without
+            .pdf), a list of them (e.g. every book for one game), or omit
+            to search all PDFs.
         max_results: Maximum number of matching chunks to return (default 8).
 
-    Returns a list of matches, each with page_start, page_end, text, and
-    relevance_score (higher is more relevant).
+    Returns {"results": [...]}, each with document, page_start, page_end,
+    text, and relevance_score (higher is more relevant). When searching
+    several documents, any not indexed yet are listed under still_indexing:
+    they're being indexed in the background, so search one by name (which
+    indexes it right away, in up to a minute for a long book) or retry
+    shortly. Pictures aren't covered; use search_visual_notes for those.
     """
+    # Wrapped in one object: a list return is sent as one content block per
+    # entry, which some clients concatenate with no separator.
+    doc_ids = [document] if isinstance(document, str) else document
     try:
-        return _index.search(document, query, max_results=max_results)
+        return _index.search(query, doc_ids, max_results=max_results)
     except ValueError as exc:
-        return [{"error": str(exc)}]
+        return {"error": str(exc)}
 
 
 @mcp.tool()
@@ -530,6 +544,11 @@ For each handout, use kind "handout" and record:
 
 
 def main() -> None:
+    # Index every PDF in the background, so searches across all of them
+    # don't have to wait. Set PDF_MCP_BACKGROUND_INDEX=0 to only index a
+    # document when it's first searched.
+    if os.environ.get("PDF_MCP_BACKGROUND_INDEX", "1") != "0":
+        _index.index_all_in_background()
     mcp.run(transport="stdio")
 
 

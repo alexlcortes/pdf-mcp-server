@@ -6,7 +6,10 @@ can be semantically searched.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
+import threading
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +20,8 @@ from chromadb.utils import embedding_functions
 from pypdf import PdfReader
 
 from pdf_mcp_server import page_images
+
+logger = logging.getLogger(__name__)
 
 # Smaller chunks keep a short lore blurb (e.g. a weapon's 1-2 sentence flavor
 # text) from sharing an embedding with unrelated surrounding stat blocks or
@@ -330,11 +335,16 @@ class PDFDocument:
         self.doc_id = doc_id
         self.path = path
         self._pages: list[str] | None = None
+        # Background indexing and tool calls can ask for the text at once;
+        # extract it only once.
+        self._lock = threading.Lock()
 
     @property
     def pages(self) -> list[str]:
         if self._pages is None:
-            self._pages = self._extract_pages()
+            with self._lock:
+                if self._pages is None:
+                    self._pages = self._extract_pages()
         return self._pages
 
     def _extract_pages(self) -> list[str]:
@@ -443,9 +453,28 @@ class PDFIndex:
         self._collection = self._client.get_or_create_collection(
             name="pdf_chunks", embedding_function=self._embedding_fn
         )
+        self._init_state()
+        self.prune_missing_documents()
+
+    def _init_state(self) -> None:
+        """In-memory state, separate from __init__ so tests can build an
+        index around a fake collection."""
         self._documents: dict[str, PDFDocument] = {}
         self._indexed_doc_ids: set[str] = set()
-        self.prune_missing_documents()
+        # Guards the dicts below and _documents; per-document locks stop two
+        # threads indexing the same document at once.
+        self._lock = threading.Lock()
+        self._doc_locks: dict[str, threading.Lock] = {}
+        # path -> ((size, mtime_ns), content hash), so a file is only
+        # re-read to hash it when it changes.
+        self._hashes: dict[Path, tuple[tuple[int, int], str]] = {}
+        # Background indexing queue, worked by one thread while non-empty.
+        self._queue: deque[str] = deque()
+        self._queued: set[str] = set()
+        self._worker: threading.Thread | None = None
+        # doc_id -> (content hash, error) for documents that failed to index;
+        # not retried until the file changes.
+        self._failed: dict[str, tuple[str, str]] = {}
 
     def get_collection(self, name: str):
         """Another Chroma collection in this index, using the same embedding
@@ -493,21 +522,50 @@ class PDFIndex:
             raise ValueError(f"Invalid document id '{doc_id}'.")
         if doc_id not in self.list_documents():
             raise ValueError(f"Unknown document '{doc_id}'.")
-        if doc_id not in self._documents:
-            path = self.pdf_dir / f"{doc_id}.pdf"
-            try:
-                path.resolve().relative_to(self.pdf_dir.resolve())
-            except ValueError as exc:
-                raise ValueError(
-                    f"Document '{doc_id}' is outside the PDF directory."
-                ) from exc
-            self._documents[doc_id] = PDFDocument(doc_id, path)
-        return self._documents[doc_id]
+        path = self.pdf_dir / f"{doc_id}.pdf"
+        try:
+            path.resolve().relative_to(self.pdf_dir.resolve())
+        except ValueError as exc:
+            raise ValueError(
+                f"Document '{doc_id}' is outside the PDF directory."
+            ) from exc
+        with self._lock:
+            if doc_id not in self._documents:
+                self._documents[doc_id] = PDFDocument(doc_id, path)
+            return self._documents[doc_id]
 
     def _content_hash(self, path: Path) -> str:
+        stat = path.stat()
+        stamp = (stat.st_size, stat.st_mtime_ns)
+        with self._lock:
+            cached = self._hashes.get(path)
+        if cached and cached[0] == stamp:
+            return cached[1]
         digest = hashlib.sha1(path.read_bytes())
         digest.update(f"index-v{INDEX_VERSION}".encode())
-        return digest.hexdigest()[:16]
+        content_hash = digest.hexdigest()[:16]
+        with self._lock:
+            self._hashes[path] = (stamp, content_hash)
+        return content_hash
+
+    def is_indexed(self, doc_id: str) -> bool:
+        """Whether the document's current content is searchable, without
+        indexing it."""
+        document = self._get_document(doc_id)
+        content_hash = self._content_hash(document.path)
+        cache_key = f"{doc_id}:{content_hash}"
+        if cache_key in self._indexed_doc_ids:
+            return True
+        # Indexed by an earlier run of the server? One stored chunk tells.
+        existing = self._collection.get(
+            where={"doc_id": doc_id}, limit=1, include=["metadatas"]
+        )
+        if existing["ids"] and (
+            (existing["metadatas"][0] or {}).get("content_hash") == content_hash
+        ):
+            self._indexed_doc_ids.add(cache_key)
+            return True
+        return False
 
     def ensure_indexed(self, doc_id: str) -> None:
         """Chunk and embed the document into Chroma if not already done for
@@ -518,19 +576,25 @@ class PDFIndex:
         cache_key = f"{doc_id}:{content_hash}"
         if cache_key in self._indexed_doc_ids:
             return
+        with self._lock:
+            doc_lock = self._doc_locks.setdefault(doc_id, threading.Lock())
+        with doc_lock:
+            if cache_key not in self._indexed_doc_ids:
+                self._index_document(document, content_hash)
+                self._indexed_doc_ids.add(cache_key)
 
+    def _index_document(self, document: PDFDocument, content_hash: str) -> None:
+        doc_id = document.doc_id
         existing = self._collection.get(where={"doc_id": doc_id})
         if existing["ids"]:
             existing_hash = (existing["metadatas"][0] or {}).get("content_hash")
             if existing_hash == content_hash:
-                self._indexed_doc_ids.add(cache_key)
                 return
             # Content changed: drop stale chunks before re-indexing.
             self._collection.delete(where={"doc_id": doc_id})
 
         chunks = _chunk_pages(document.pages)
         if not chunks:
-            self._indexed_doc_ids.add(cache_key)
             return
 
         ids, texts, metadatas = [], [], []
@@ -546,30 +610,127 @@ class PDFIndex:
                 }
             )
         self._collection.add(ids=ids, documents=texts, metadatas=metadatas)
-        self._indexed_doc_ids.add(cache_key)
 
-    def search(self, doc_id: str, query: str, max_results: int = 5) -> list[dict]:
-        self.ensure_indexed(doc_id)
-        results = self._collection.query(
-            query_texts=[query],
-            n_results=max_results,
-            where={"doc_id": doc_id},
-        )
+    # -- background indexing -----------------------------------------------
+
+    def request_indexing(self, doc_ids: list[str]) -> None:
+        """Queue documents to be indexed by a background thread, so a search
+        across many documents doesn't wait minutes for all of them."""
+        with self._lock:
+            for doc_id in doc_ids:
+                if doc_id not in self._queued:
+                    self._queue.append(doc_id)
+                    self._queued.add(doc_id)
+            if self._queue and self._worker is None:
+                self._worker = threading.Thread(
+                    target=self._index_queue, name="pdf-indexer", daemon=True
+                )
+                self._worker.start()
+
+    def index_all_in_background(self) -> None:
+        """Queue every document, smallest file first so small books become
+        searchable soonest. Already-indexed documents are skipped quickly."""
+        documents = self.list_documents()
+        documents.sort(key=lambda d: (self.pdf_dir / f"{d}.pdf").stat().st_size)
+        self.request_indexing(documents)
+
+    def _index_queue(self) -> None:
+        while True:
+            with self._lock:
+                if not self._queue:
+                    self._worker = None
+                    return
+                doc_id = self._queue[0]
+            try:
+                if not self._failed_for_current_content(doc_id):
+                    self.ensure_indexed(doc_id)
+                    self._failed.pop(doc_id, None)
+            except Exception as exc:  # keep indexing the other documents
+                logger.exception("Indexing %s failed", doc_id)
+                try:
+                    content_hash = self._content_hash(self._get_document(doc_id).path)
+                except Exception:
+                    content_hash = ""
+                self._failed[doc_id] = (content_hash, str(exc))
+            finally:
+                with self._lock:
+                    self._queue.popleft()
+                    self._queued.discard(doc_id)
+
+    def _failed_for_current_content(self, doc_id: str) -> str | None:
+        """The indexing error for this document, if indexing its current
+        content already failed."""
+        failure = self._failed.get(doc_id)
+        if failure is None:
+            return None
+        try:
+            current = self._content_hash(self._get_document(doc_id).path)
+        except (OSError, ValueError):
+            return failure[1]
+        return failure[1] if failure[0] == current else None
+
+    # -- search --------------------------------------------------------------
+
+    def search(
+        self, query: str, doc_ids: list[str] | None = None, max_results: int = 8
+    ) -> dict:
+        """Semantic search over one, several, or (doc_ids=None) all
+        documents, ranked together. A single document is indexed first if
+        needed; when searching several, documents not indexed yet are queued
+        for background indexing and listed under still_indexing instead of
+        making the search wait for them."""
+        if doc_ids is None:
+            doc_ids = self.list_documents()
+        doc_ids = list(dict.fromkeys(doc_ids))  # drop duplicates, keep order
+        for doc_id in doc_ids:
+            self._get_document(doc_id)  # validate before doing any work
+
+        failed: dict[str, str] = {}
+        if len(doc_ids) == 1:
+            self.ensure_indexed(doc_ids[0])
+            ready, pending = doc_ids, []
+        else:
+            ready, pending = [], []
+            for doc_id in doc_ids:
+                if self.is_indexed(doc_id):
+                    ready.append(doc_id)
+                elif error := self._failed_for_current_content(doc_id):
+                    failed[doc_id] = error
+                else:
+                    pending.append(doc_id)
+            self.request_indexing(pending)
+
         hits = []
-        ids = results.get("ids", [[]])[0]
-        docs = results.get("documents", [[]])[0]
-        metas = results.get("metadatas", [[]])[0]
-        distances = results.get("distances", [[]])[0]
-        for _id, text, meta, distance in zip(ids, docs, metas, distances):
-            hits.append(
-                {
-                    "page_start": meta["page_start"],
-                    "page_end": meta["page_end"],
-                    "text": text,
-                    "relevance_score": round(1 - distance, 4),
-                }
+        if ready:
+            where = (
+                {"doc_id": ready[0]}
+                if len(ready) == 1
+                else {"doc_id": {"$in": ready}}
             )
-        return hits
+            results = self._collection.query(
+                query_texts=[query], n_results=max_results, where=where
+            )
+            ids = results.get("ids", [[]])[0]
+            docs = results.get("documents", [[]])[0]
+            metas = results.get("metadatas", [[]])[0]
+            distances = results.get("distances", [[]])[0]
+            for _id, text, meta, distance in zip(ids, docs, metas, distances):
+                hits.append(
+                    {
+                        "document": meta["doc_id"],
+                        "page_start": meta["page_start"],
+                        "page_end": meta["page_end"],
+                        "text": text,
+                        "relevance_score": round(1 - distance, 4),
+                    }
+                )
+
+        response: dict = {"results": hits}
+        if pending:
+            response["still_indexing"] = pending
+        if failed:
+            response["failed_to_index"] = failed
+        return response
 
     def get_page(self, doc_id: str, page_number: int) -> str:
         return self._get_document(doc_id).page_text(page_number)

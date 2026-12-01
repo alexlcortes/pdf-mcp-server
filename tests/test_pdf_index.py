@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pdfplumber
 
@@ -139,7 +140,7 @@ class GetDocumentTests(unittest.TestCase):
 
             index = object.__new__(PDFIndex)
             index.pdf_dir = pdf_dir
-            index._documents = {}
+            index._init_state()
 
             document = index._get_document("rulebook")
 
@@ -170,6 +171,7 @@ class PruneMissingDocumentsTests(unittest.TestCase):
 
             index = object.__new__(PDFIndex)
             index.pdf_dir = pdf_dir
+            index._init_state()
             index._collection = _FakeCollection(
                 ["FAGE", "FAGE", "GRR6101_FAGE_Core", "removed"]
             )
@@ -178,6 +180,183 @@ class PruneMissingDocumentsTests(unittest.TestCase):
 
             self.assertEqual(pruned, ["GRR6101_FAGE_Core", "removed"])
             self.assertEqual(index._collection.doc_ids, ["FAGE", "FAGE"])
+
+
+class FakeChunks:
+    """In-memory stand-in for the pdf_chunks Chroma collection. query()
+    ranks chunks by how many query words they contain."""
+
+    def __init__(self) -> None:
+        self.items: dict[str, tuple[str, dict]] = {}
+
+    @staticmethod
+    def _matches(meta: dict, where: dict | None) -> bool:
+        if not where:
+            return True
+        wanted = where["doc_id"]
+        if isinstance(wanted, dict):
+            return meta["doc_id"] in wanted["$in"]
+        return meta["doc_id"] == wanted
+
+    def add(self, ids, documents, metadatas) -> None:
+        for id_, doc, meta in zip(ids, documents, metadatas):
+            self.items[id_] = (doc, meta)
+
+    def get(self, where=None, include=None, limit=None) -> dict:
+        ids = [i for i, (_, m) in self.items.items() if self._matches(m, where)]
+        ids = ids[:limit] if limit else ids
+        return {"ids": ids, "metadatas": [self.items[i][1] for i in ids]}
+
+    def delete(self, where) -> None:
+        for id_ in self.get(where)["ids"]:
+            del self.items[id_]
+
+    def query(self, query_texts, n_results, where=None) -> dict:
+        words = set(query_texts[0].lower().split())
+        ranked = sorted(
+            (
+                (-len(words & set(doc.lower().split())), id_)
+                for id_, (doc, meta) in self.items.items()
+                if self._matches(meta, where)
+            )
+        )[:n_results]
+        ids = [id_ for _, id_ in ranked]
+        return {
+            "ids": [ids],
+            "documents": [[self.items[i][0] for i in ids]],
+            "metadatas": [[self.items[i][1] for i in ids]],
+            "distances": [[0.25 for _ in ids]],
+        }
+
+
+class SearchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.pdf_dir = Path(temp_dir.name)
+        for name, text in (
+            ("CoreRules", "Replicants are stronger than humans."),
+            ("Adventure", "The owl was stolen from the zoo."),
+            ("Maps", "Floor plan of the hotel."),
+        ):
+            build_pdf(
+                self.pdf_dir / f"{name}.pdf",
+                [PageSpec(texts=[TextSpec(text, 72, 700)])],
+            )
+        self.index = object.__new__(PDFIndex)
+        self.index.pdf_dir = self.pdf_dir
+        self.index._init_state()
+        self.index._collection = FakeChunks()
+
+    def wait_for_background_indexing(self) -> None:
+        while (worker := self.index._worker) is not None:
+            worker.join(timeout=10)
+
+    def test_single_document_is_indexed_and_searched_right_away(self) -> None:
+        response = self.index.search("who stole the owl", ["Adventure"])
+
+        self.assertEqual(
+            response,
+            {
+                "results": [
+                    {
+                        "document": "Adventure",
+                        "page_start": 1,
+                        "page_end": 1,
+                        "text": "The owl was stolen from the zoo.",
+                        "relevance_score": 0.75,
+                    }
+                ]
+            },
+        )
+
+    def test_unindexed_documents_are_indexed_in_the_background(self) -> None:
+        self.index.ensure_indexed("CoreRules")
+
+        first = self.index.search("replicants owl hotel")
+
+        self.assertEqual([r["document"] for r in first["results"]], ["CoreRules"])
+        self.assertEqual(sorted(first["still_indexing"]), ["Adventure", "Maps"])
+
+        self.wait_for_background_indexing()
+        second = self.index.search("replicants owl hotel")
+
+        self.assertEqual(
+            sorted(r["document"] for r in second["results"]),
+            ["Adventure", "CoreRules", "Maps"],
+        )
+        self.assertNotIn("still_indexing", second)
+
+    def test_documents_indexed_by_an_earlier_run_are_ready_immediately(
+        self,
+    ) -> None:
+        for doc_id in ("CoreRules", "Adventure", "Maps"):
+            self.index.ensure_indexed(doc_id)
+        # A fresh index (as after restarting the server) over the same store.
+        restarted = object.__new__(PDFIndex)
+        restarted.pdf_dir = self.pdf_dir
+        restarted._init_state()
+        restarted._collection = self.index._collection
+
+        with mock.patch.object(restarted, "_index_document") as reindex:
+            response = restarted.search("replicants owl hotel")
+
+        reindex.assert_not_called()
+        self.assertNotIn("still_indexing", response)
+        self.assertEqual(len(response["results"]), 3)
+
+    def test_results_from_several_documents_are_ranked_together(self) -> None:
+        for doc_id in ("CoreRules", "Adventure", "Maps"):
+            self.index.ensure_indexed(doc_id)
+
+        response = self.index.search(
+            "the owl stolen from the zoo", ["Maps", "Adventure"], max_results=1
+        )
+
+        self.assertEqual(
+            [r["document"] for r in response["results"]], ["Adventure"]
+        )
+
+    def test_a_document_that_fails_to_index_is_reported_not_retried(self) -> None:
+        original = self.index._index_document
+
+        def fail_for_maps(document, content_hash):
+            if document.doc_id == "Maps":
+                raise RuntimeError("corrupt PDF")
+            original(document, content_hash)
+
+        with (
+            mock.patch.object(
+                self.index, "_index_document", side_effect=fail_for_maps
+            ),
+            self.assertLogs("pdf_mcp_server.pdf_index", "ERROR"),
+        ):
+            self.index.index_all_in_background()
+            self.wait_for_background_indexing()
+            response = self.index.search("hotel")
+
+        self.assertEqual(response["failed_to_index"], {"Maps": "corrupt PDF"})
+        self.assertNotIn("still_indexing", response)
+        self.assertIsNone(self.index._worker)
+
+    def test_rejects_unknown_documents(self) -> None:
+        with self.assertRaises(ValueError):
+            self.index.search("anything", ["CoreRules", "Missing"])
+
+    def test_pdf_is_only_rehashed_when_it_changes(self) -> None:
+        path = self.pdf_dir / "Maps.pdf"
+        with mock.patch.object(
+            Path, "read_bytes", autospec=True, side_effect=Path.read_bytes
+        ) as read:
+            first = self.index._content_hash(path)
+            self.index._content_hash(path)
+            self.assertEqual(read.call_count, 1)
+
+            build_pdf(path, [PageSpec(texts=[TextSpec("A new floor plan.", 72, 700)])])
+            second = self.index._content_hash(path)
+
+        self.assertEqual(read.call_count, 2)
+        self.assertNotEqual(first, second)
 
 
 if __name__ == "__main__":

@@ -128,6 +128,29 @@ class GetImageTests(unittest.TestCase):
         self.assertIn("has 1 picture(s)", content[0].text)
 
 
+class SearchPdfTests(unittest.TestCase):
+    def test_accepts_one_document_a_list_or_none(self) -> None:
+        for document, doc_ids in (
+            ("FAGE", ["FAGE"]),
+            (["FAGE", "BREAK"], ["FAGE", "BREAK"]),
+            (None, None),
+        ):
+            with self.subTest(document=document):
+                index = mock.Mock()
+                index.search.return_value = {"results": []}
+                args = {"query": "initiative"}
+                if document is not None:
+                    args["document"] = document
+
+                content = call_tool(index, "search_pdf", args)
+
+                index.search.assert_called_once_with(
+                    "initiative", doc_ids, max_results=8
+                )
+                self.assertEqual(len(content), 1)
+                self.assertEqual(json.loads(content[0].text), {"results": []})
+
+
 class FindVisualPagesTests(unittest.TestCase):
     def test_returns_all_pages_in_a_single_block(self) -> None:
         index = mock.Mock()
