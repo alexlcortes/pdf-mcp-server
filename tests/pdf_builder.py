@@ -25,6 +25,8 @@ class TextSpec:
     size: float = 12
     # Text matrix rotation/skew terms; (1, 0, 0, 1) is upright.
     matrix: tuple[float, float, float, float] = (1, 0, 0, 1)
+    # Extra space after every character (letter spacing), in points.
+    char_spacing: float = 0
 
 
 @dataclass
@@ -71,7 +73,8 @@ def build_pdf(path: Path, pages: list[PageSpec]) -> Path:
         for text in page.texts:
             a, b, c, d = text.matrix
             content.append(
-                f"BT /F1 {text.size} Tf {a} {b} {c} {d} {text.x} {text.y} Tm "
+                f"BT /F1 {text.size} Tf {text.char_spacing} Tc "
+                f"{a} {b} {c} {d} {text.x} {text.y} Tm "
                 f"({_escape(text.text)}) Tj ET"
             )
         stream = "\n".join(content).encode("latin-1")

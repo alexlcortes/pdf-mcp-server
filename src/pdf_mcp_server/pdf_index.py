@@ -12,6 +12,7 @@ from pathlib import Path
 
 import chromadb
 import pdfplumber
+import pdfplumber.utils
 from chromadb.utils import embedding_functions
 from pypdf import PdfReader
 
@@ -28,7 +29,7 @@ _BOUNDARY_SEARCH_WINDOW = 150
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
 # Bump whenever extraction or chunking changes, so existing indexes (keyed by
 # PDF content hash) are rebuilt instead of serving chunks from the old logic.
-INDEX_VERSION = "3"
+INDEX_VERSION = "4"
 
 # A page with fewer extractable words than this is treated as mostly visual
 # (a map, illustration, handout, or portrait): its text alone doesn't capture
@@ -38,6 +39,18 @@ VISUAL_PAGE_MAX_WORDS = 80
 # Largest offset (points) at which a glyph drawn over an identical glyph is
 # treated as a duplicate copy rather than a separate letter.
 _DEDUPE_MAX_OFFSET = 1.0
+
+# Letter-spaced ("tracked") text: a line counts as tracked when the gaps
+# between its adjacent letters are mostly alike and between these fractions of
+# the font size. pdfplumber would otherwise split every letter into its own
+# word ("Y U K O N  H O T E L"). The upper bound keeps evenly spaced labels
+# (grid references, table cells) from being joined up.
+_TRACKING_MIN_GAP_RATIO = 0.08
+_TRACKING_MAX_GAP_RATIO = 0.6
+_TRACKING_MIN_GAPS = 3
+_TRACKING_CONSISTENT_FRACTION = 0.75
+# Chars whose bottom edges are within this many points share a line.
+_LINE_BOTTOM_TOLERANCE = 1.5
 
 # Two-column detection: look for a vertical gutter in the middle band of the
 # page that at most a few words (full-width headings) cross. Single-column
@@ -58,6 +71,7 @@ _CID_PLACEHOLDER_RE = re.compile(r"\(cid:\d+\)\s*")
 def _clean_extracted_text(text: str) -> str:
     text = _CID_PLACEHOLDER_RE.sub("", text)
     text = re.sub(r"[ \t]+\n", "\n", text)  # trailing spaces before newlines
+    text = re.sub(r"(?m)^[ \t]+", "", text)  # leading spaces
     text = re.sub(r"\n{3,}", "\n\n", text)  # collapse excess blank lines
     return text
 
@@ -81,6 +95,60 @@ _NORMALIZE_FOR_MATCH = str.maketrans(
 
 def _normalize_for_match(text: str) -> str:
     return text.translate(_NORMALIZE_FOR_MATCH).lower()
+
+
+def _remove_letter_spacing(chars: list[dict]) -> list[dict]:
+    """Return chars with the extra spacing of letter-spaced lines closed up,
+    so pdfplumber joins their letters into words. Word breaks then come from
+    the line's space characters, or from gaps wider than the letter spacing.
+    Lines with ordinary spacing are returned unchanged.
+    """
+    # Group chars into lines by their bottom edge, so mixed sizes on one line
+    # (small caps, a larger initial letter, punctuation) move together.
+    lines: list[list[dict]] = []
+    for char in sorted(chars, key=lambda c: c["bottom"]):
+        if lines and char["bottom"] - lines[-1][0]["bottom"] <= _LINE_BOTTOM_TOLERANCE:
+            lines[-1].append(char)
+        else:
+            lines.append([char])
+
+    shifted: dict[int, dict] = {}  # id(original char) -> moved copy
+    for line in lines:
+        line.sort(key=lambda c: c["x0"])
+        # Gaps between adjacent visible chars, as a fraction of font size.
+        ratios = [
+            (b["x0"] - a["x1"]) / a["size"]
+            for a, b in zip(line, line[1:])
+            if a["text"].strip() and b["text"].strip() and a["size"] > 0
+        ]
+        if len(ratios) < _TRACKING_MIN_GAPS:
+            continue
+        spacing = sorted(ratios)[len(ratios) // 2]
+        consistent = sum(0.6 * spacing <= r <= 1.6 * spacing for r in ratios)
+        if not (
+            _TRACKING_MIN_GAP_RATIO <= spacing <= _TRACKING_MAX_GAP_RATIO
+            and consistent >= _TRACKING_CONSISTENT_FRACTION * len(ratios)
+        ):
+            continue
+        # Shrink every gap by the letter spacing, shifting the rest of the
+        # line left to match.
+        shift = 0.0
+        for previous, char in zip(line, line[1:]):
+            gap = max(char["x0"] - previous["x1"], 0.0)
+            shift += min(gap, spacing * previous["size"])
+            shifted[id(char)] = {
+                **char,
+                "x0": char["x0"] - shift,
+                "x1": char["x1"] - shift,
+            }
+    # Keep the original order: pdfplumber's word building depends on it.
+    return [shifted.get(id(char), char) for char in chars]
+
+
+def _chars_text(chars: list[dict]) -> str:
+    """Text of upright chars, like pdfplumber's extract_text, but reading
+    letter-spaced lines as words."""
+    return pdfplumber.utils.extract_text(_remove_letter_spacing(chars)) or ""
 
 
 def _find_gutter(words: list[dict], page_width: float) -> tuple[float, float] | None:
@@ -141,7 +209,7 @@ def _region_text(
         cy = (obj["top"] + obj["bottom"]) / 2
         return x0 <= cx < x1 and top <= cy < bottom
 
-    return page.filter(inside).extract_text() or ""
+    return _chars_text(page.filter(inside).chars)
 
 
 def _dedupe_chars(page: pdfplumber.page.Page) -> pdfplumber.page.Page:
@@ -219,7 +287,7 @@ def _upright_text(page: pdfplumber.page.Page) -> str:
     words = page.extract_words()
     gutter = _find_gutter(words, page.width)
     if gutter is None:
-        return page.extract_text() or ""
+        return _chars_text(page.chars)
     gutter_x0, gutter_x1 = gutter
     split_x = (gutter_x0 + gutter_x1) / 2
 

@@ -114,5 +114,4 @@ Fully quit and reopen Claude Desktop afterward — it only reads this file at la
 - Two-column pages are read column by column, but more complex layouts — three or more columns, a full-width section above two columns, rotated/sidebar elements (e.g. character sheet forms) — can still come out in a garbled reading order. This is a limitation of coordinate-based PDF text extraction, not specific to this tool.
 - Each search covers one document; there's no single search across all PDFs at once.
 - `list_page_images` reports picture *regions*, not what they show: decorative page borders and frames are listed alongside real illustrations. Claude has to look to tell them apart.
-- Letter-spaced display text (e.g. a heading set with wide tracking) is extracted with spaces between letters ("Y U K O N  H O T E L"), so exact-phrase search won't match it.
 - The "mostly visual" check is a word count, so a page with a large illustration *and* plenty of text isn't flagged; Claude can still view any page with `get_page_image`.

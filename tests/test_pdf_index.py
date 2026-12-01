@@ -88,6 +88,36 @@ class ExtractPageTextTests(unittest.TestCase):
         self.assertEqual(" ".join(lines[1:]), "Alcon Ent. Sector 5")
 
 
+    def test_letter_spaced_text_reads_as_words(self) -> None:
+        text = self.extract(
+            TextSpec("YUKON HOTEL", x=72, y=700, size=28, char_spacing=12),
+            TextSpec("The stars are hidden", x=72, y=600, size=16, char_spacing=3),
+        )
+
+        self.assertEqual(text.splitlines(), ["YUKON HOTEL", "The stars are hidden"])
+
+    def test_widely_spaced_labels_are_not_joined(self) -> None:
+        # Grid labels spaced more than half the font size apart, with no
+        # space characters between them.
+        labels = [
+            TextSpec(label, x=72 + 30 * i, y=700) for i, label in enumerate("ABCDE")
+        ]
+
+        self.assertEqual(self.extract(*labels), "A B C D E")
+
+    def test_small_caps_heading_keeps_its_words(self) -> None:
+        # Small caps: a full-size initial followed by smaller, slightly
+        # letter-spaced capitals.
+        text = self.extract(
+            TextSpec("S", x=72, y=700, size=10),
+            TextSpec("TRENGTH,", x=79, y=700, size=7, char_spacing=1.2),
+            TextSpec("H", x=130, y=700, size=10),
+            TextSpec("EART", x=138, y=700, size=7, char_spacing=1.2),
+        )
+
+        self.assertEqual(text, "STRENGTH, HEART")
+
+
 class VisualPageTests(unittest.TestCase):
     def test_pages_with_few_words_are_mostly_visual(self) -> None:
         document = PDFDocument("doc", Path("doc.pdf"))
