@@ -1,5 +1,7 @@
 # pdf-mcp-server
 
+[![Tests](https://github.com/alexlcortes/pdf-mcp-server/actions/workflows/tests.yml/badge.svg)](https://github.com/alexlcortes/pdf-mcp-server/actions/workflows/tests.yml)
+
 A local [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that lets Claude Desktop search and read your own PDFs (built for tabletop RPG rulebooks, maps, and handouts) and answer questions from what's actually in them. It also lets Claude look at maps and artwork and keep searchable notes about them. Everything runs on your computer. To install it, see [Setup](#setup).
 
 ## Why
@@ -207,7 +209,7 @@ Then restart Claude Desktop. If an update changes how text is extracted, the ser
 uv run python -m unittest discover -s tests
 ```
 
-The tests build small PDFs of their own, so they don't need your books or the search model.
+The tests build small PDFs of their own, so they don't need your books or the search model. GitHub runs them on every push to `main` and every pull request, on macOS with Python 3.12 and 3.14.
 
 ## Known limitations (v1)
 

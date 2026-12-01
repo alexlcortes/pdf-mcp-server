@@ -1,0 +1,34 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # macOS is the supported platform, and its PyTorch wheels don't pull in
+    # the gigabytes of NVIDIA CUDA packages that Linux ones do.
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Python pyproject.toml allows, and the newest in use.
+        python-version: ["3.12", "3.14"]
+    name: Python ${{ matrix.python-version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      # --locked fails if uv.lock is out of date with pyproject.toml.
+      - run: uv sync --locked
+
+      # The tests build their own small PDFs and don't load the search model.
+      - run: uv run python -m unittest discover -s tests -v
