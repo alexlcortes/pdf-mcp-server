@@ -167,5 +167,46 @@ class RenderRegionTests(PdfTestCase):
             page_images.render_region(path, 0)
 
 
+class ContactSheetTests(PdfTestCase):
+    def test_fits_the_size_limit_and_reports_the_pages_shown(self) -> None:
+        path = self.pdf(*(PageSpec() for _ in range(45)))
+
+        sheet, first, last, total = page_images.render_contact_sheet(path, 1)
+        rest, next_first, next_last, _ = page_images.render_contact_sheet(path, 41)
+
+        self.assertEqual((first, last, total), (1, 40, 45))
+        self.assertEqual((next_first, next_last), (41, 45))
+        for rendered in (sheet, rest):
+            image = Image.open(io.BytesIO(rendered.data))
+            self.assertEqual(image.format, "JPEG")
+            self.assertLessEqual(max(image.size), page_images.MAX_IMAGE_EDGE_PX)
+
+    def test_wide_pages_still_fit(self) -> None:
+        path = self.pdf(*(PageSpec(width=1728, height=612) for _ in range(40)))
+
+        sheet, *_ = page_images.render_contact_sheet(path, 1)
+
+        self.assertLessEqual(sheet.width_px, page_images.MAX_IMAGE_EDGE_PX)
+        self.assertLessEqual(sheet.height_px, page_images.MAX_IMAGE_EDGE_PX)
+
+    def test_shows_page_content(self) -> None:
+        # One red page: its thumbnail's center should be red.
+        path = self.pdf(PageSpec(images=[ImageSpec(0, 0, 612, 792, color=RED)]))
+
+        sheet, *_ = page_images.render_contact_sheet(path, 1, count=1)
+
+        image = Image.open(io.BytesIO(sheet.data)).convert("RGB")
+        center = image.getpixel((image.width // 2, image.height // 2))
+        for got, want in zip(center, RED):
+            self.assertAlmostEqual(got, want, delta=20)
+
+    def test_rejects_bad_ranges(self) -> None:
+        path = self.pdf(PageSpec(), PageSpec())
+
+        for first, count in ((0, 10), (3, 10), (1, 0), (1, 41)):
+            with self.subTest(first=first, count=count), self.assertRaises(ValueError):
+                page_images.render_contact_sheet(path, first, count)
+
+
 if __name__ == "__main__":
     unittest.main()

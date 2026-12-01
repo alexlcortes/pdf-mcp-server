@@ -936,6 +936,12 @@ class PDFIndex:
         path = self._get_document(doc_id).path
         return page_images.page_layouts(path, [page_number])[0]
 
+    def render_thumbnails(
+        self, doc_id: str, first_page: int, count: int
+    ) -> tuple[page_images.RenderedImage, int, int, int]:
+        path = self._get_document(doc_id).path
+        return page_images.render_contact_sheet(path, first_page, count)
+
     def render_page(
         self, doc_id: str, page_number: int, region: list[float] | None = None
     ) -> page_images.RenderedImage:

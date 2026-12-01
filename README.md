@@ -30,6 +30,7 @@ Indexing every book takes a while the first time (about 7 minutes for ~20 rulebo
 | `list_page_images(document, page_number)` | Picture regions on a page, with positions as page fractions |
 | `get_page_image(document, page_number, region)` | The page (or a region of it, to zoom in) as an image Claude can look at |
 | `get_image(document, page_number, image_index)` | One picture from `list_page_images`, cropped and zoomed |
+| `get_page_thumbnails(document, first_page, count)` | Up to 40 pages as numbered thumbnails in one image, to spot maps and art anywhere in a book |
 | `record_visual_note(document, page_number, kind, title, description, ...)` | Save what Claude saw in a picture (map, character, handout, ...) as a searchable note |
 | `search_visual_notes(query, document, kind, max_results)` | Search saved notes, across every document by default — exact name matches first, then by meaning |
 | `list_visual_notes(document, page_number)` | List saved notes, e.g. to see which pages are already catalogued |
@@ -40,6 +41,7 @@ Indexing every book takes a while the first time (about 7 minutes for ~20 rulebo
 Text search can't see pictures, so the server also lets Claude look at pages directly. It renders a page (or part of one) as a JPEG and returns it to Claude, which reads it with its own vision — no extra model or API key needed.
 
 - Pages with fewer than 80 words of extractable text are treated as *mostly visual*: `find_visual_pages` lists them, and `get_pdf_page` adds a note telling Claude to view the page instead of trusting the text.
+- Maps and illustrations on pages that also have text (most rulebook and adventure art) aren't caught by that word count, and the PDF's own structure can't reliably tell an illustration from a decorative border. So Claude finds those by looking: `get_page_thumbnails` shows 40 numbered pages in one image, so scanning a 250-page book takes about 7 images, and Claude then opens the pages that show a map or picture.
 - Images are capped at 1568 px on the long edge (Claude downsamples anything larger), so small map labels may need a closer look: `get_page_image` takes a `region` (`[x0, y0, x1, y1]` as fractions of the page, top-left origin) and renders smaller regions at higher resolution, up to 600 dpi.
 - `list_page_images` merges picture pieces that touch (many PDFs slice one illustration into strips or tiles) and lists full-page pictures separately, since they're usually background textures.
 - Each image Claude views costs roughly 1–1.5k tokens of context.
@@ -58,7 +60,7 @@ To catalogue a whole book, use one of the server's prompts. In Claude Desktop, o
 | `catalog_art(document, pages)` | Character portraits, creatures, scenes, items: who or what, and what they look like |
 | `transcribe_handouts(document, pages)` | Each handout's full text, plus what photos show |
 
-Leave `pages` empty to work through every page `find_visual_pages` reports, or give a range such as `1-14`. Claude works in batches of about 10 pages, skips pages that already have notes, and checks in after each batch.
+Leave `pages` empty to work through the whole book (Claude finds the pages with `find_visual_pages` and by scanning thumbnails), or give a range such as `1-14`. Claude works in batches of about 10 pages, skips pages that already have notes, and checks in after each batch.
 
 Notes are saved to `notes/visual_notes.json` (set `PDF_MCP_NOTES_FILE` to change it). It's plain JSON you can read, edit, or back up, and it's gitignored like `pdfs/`. Unlike `.index/`, it isn't a cache: deleting it deletes the notes. (The notes' search index lives in `.index/` and is rebuilt from the file automatically.) Recording a note for the same page region again replaces the old one.
 
@@ -217,7 +219,7 @@ The tests build small PDFs of their own, so they don't need your books or the se
 - Two-column pages are read column by column, but more complex layouts — three or more columns, a full-width section above two columns, rotated/sidebar elements (e.g. character sheet forms) — can still come out in a garbled reading order. This is a limitation of coordinate-based PDF text extraction, not specific to this tool.
 - Semantic search uses a small local model that matches meaning loosely. Across many books, a big book can outrank the right small one, and version numbers or codes ("5.2.1") count for little: describe what you're after ("revised rules for monster actions"), name the book, or use `find_exact_text` for exact terms.
 - `list_page_images` reports picture *regions*, not what they show: decorative page borders and frames are listed alongside real illustrations. Claude has to look to tell them apart.
-- The "mostly visual" check is a word count, so a page with a large illustration *and* plenty of text isn't flagged; Claude can still view any page with `get_page_image`.
+- The "mostly visual" check is a word count, so a page with a large illustration *and* plenty of text isn't flagged by `find_visual_pages`; Claude finds those by scanning `get_page_thumbnails`, which costs about one image per 40 pages.
 
 ## License
 

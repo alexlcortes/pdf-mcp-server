@@ -10,11 +10,13 @@ into, so Claude can go straight from a listed picture to a close-up.
 from __future__ import annotations
 
 import io
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
+from PIL import Image, ImageDraw, ImageFont
 
 # Claude downsamples any image whose long edge exceeds ~1568px, so rendering
 # larger only costs transfer size and context without adding visible detail.
@@ -34,6 +36,12 @@ _MIN_REGION_FRACTION = 0.01
 # Image pieces closer than this many points are treated as one picture: many
 # PDFs slice a single illustration into strips or tiles.
 _MERGE_TOLERANCE_PT = 2.0
+# Contact sheets: how many page thumbnails fit in one image, and their layout.
+MAX_THUMBNAILS = 40
+_SHEET_COLUMNS = 8
+_SHEET_GAP_PX = 6
+_LABEL_FONT_PX = 16
+
 # Resolution of the grid used to measure what fraction of the page the
 # (non-full-page) pictures cover.
 _COVERAGE_GRID = 48
@@ -279,3 +287,65 @@ def render_region(
         height_px=image.height,
         dpi=round(scale * 72),
     )
+
+
+def render_contact_sheet(
+    path: Path, first_page: int, count: int = MAX_THUMBNAILS
+) -> tuple[RenderedImage, int, int, int]:
+    """Render up to MAX_THUMBNAILS consecutive pages as numbered thumbnails
+    in one JPEG, for spotting maps and artwork across a whole book cheaply.
+    Returns the image, the first and last page shown, and the page count.
+    """
+    if not 1 <= count <= MAX_THUMBNAILS:
+        raise ValueError(f"count must be between 1 and {MAX_THUMBNAILS}.")
+    pdf = _open(path)
+    try:
+        total = len(pdf)
+        _check_page(pdf, first_page)
+        last_page = min(first_page + count - 1, total)
+        pages = [pdf[n - 1] for n in range(first_page, last_page + 1)]
+        sizes = [page.get_size() for page in pages]
+        columns = min(_SHEET_COLUMNS, len(pages))
+        rows = math.ceil(len(pages) / columns)
+        # One cell size for every page, shaped like the widest page, scaled
+        # so the whole grid fits the image size limit.
+        aspect = max(w / h for w, h in sizes)
+        cell_h = min(
+            (MAX_IMAGE_EDGE_PX - _SHEET_GAP_PX * (columns + 1)) / (columns * aspect),
+            (MAX_IMAGE_EDGE_PX - _SHEET_GAP_PX * (rows + 1)) / rows,
+        )
+        cell_w = cell_h * aspect
+        sheet = Image.new(
+            "RGB",
+            (
+                round(columns * cell_w + _SHEET_GAP_PX * (columns + 1)),
+                round(rows * cell_h + _SHEET_GAP_PX * (rows + 1)),
+            ),
+            "white",
+        )
+        draw = ImageDraw.Draw(sheet)
+        font = ImageFont.load_default(size=_LABEL_FONT_PX)
+        for k, (page, (w, h)) in enumerate(zip(pages, sizes)):
+            scale = min(cell_w / w, cell_h / h)
+            thumb = page.render(scale=scale).to_pil().convert("RGB")
+            x = round(_SHEET_GAP_PX + (k % columns) * (cell_w + _SHEET_GAP_PX))
+            y = round(_SHEET_GAP_PX + (k // columns) * (cell_h + _SHEET_GAP_PX))
+            sheet.paste(thumb, (x, y))
+            label = str(first_page + k)
+            left, top, right, bottom = draw.textbbox((0, 0), label, font=font)
+            draw.rectangle(
+                [x, y, x + right - left + 8, y + bottom - top + 8], fill="black"
+            )
+            draw.text((x + 4 - left, y + 4 - top), label, fill="white", font=font)
+    finally:
+        pdf.close()
+
+    buffer = io.BytesIO()
+    sheet.save(buffer, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+    image = RenderedImage(
+        data=buffer.getvalue(),
+        width_px=sheet.width,
+        height_px=sheet.height,
+        dpi=round(cell_h / max(h for _, h in sizes) * 72),
+    )
+    return image, first_page, last_page, total

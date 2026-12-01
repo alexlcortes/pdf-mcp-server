@@ -106,6 +106,41 @@ class GetPageImageTests(unittest.TestCase):
         self.assertEqual(content[0].text, "Error: region must be four numbers")
 
 
+class GetPageThumbnailsTests(unittest.TestCase):
+    def test_returns_the_sheet_and_where_to_continue(self) -> None:
+        index = mock.Mock()
+        index.render_thumbnails.return_value = (
+            RenderedImage(data=b"sheet", width_px=1500, height_px=1000, dpi=24),
+            41,
+            80,
+            248,
+        )
+
+        content = call_tool(
+            index, "get_page_thumbnails", {"document": "Ring", "first_page": 41}
+        )
+
+        index.render_thumbnails.assert_called_once_with("Ring", 41, 40)
+        self.assertEqual([block.type for block in content], ["image", "text"])
+        self.assertIn("pages 41-80 of 248", content[1].text)
+        self.assertIn("Next: first_page=81.", content[1].text)
+
+    def test_last_sheet_has_no_next_page(self) -> None:
+        index = mock.Mock()
+        index.render_thumbnails.return_value = (
+            RenderedImage(data=b"sheet", width_px=1500, height_px=500, dpi=24),
+            241,
+            248,
+            248,
+        )
+
+        content = call_tool(
+            index, "get_page_thumbnails", {"document": "Ring", "first_page": 241}
+        )
+
+        self.assertNotIn("Next", content[1].text)
+
+
 class GetImageTests(unittest.TestCase):
     def test_renders_the_listed_picture_region(self) -> None:
         index = image_index()
@@ -309,10 +344,11 @@ class CatalogPromptTests(unittest.TestCase):
         result = asyncio.run(server.mcp.get_prompt(name, args))
         return result.messages[0].content.text
 
-    def test_without_pages_starts_from_find_visual_pages(self) -> None:
+    def test_without_pages_finds_pages_by_text_and_thumbnails(self) -> None:
         text = self.get_prompt("catalog_maps", {"document": "Maps"})
 
-        self.assertIn('Call find_visual_pages for "Maps"', text)
+        self.assertIn('call find_visual_pages for "Maps"', text)
+        self.assertIn("get_page_thumbnails", text)
         self.assertIn("record_visual_note", text)
         self.assertIn('use kind "map"', text)
 

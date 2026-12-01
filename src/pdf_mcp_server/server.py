@@ -166,6 +166,10 @@ def find_visual_pages(document: str) -> dict:
     maps, full-page art, character portraits, handouts. Their text can't be
     found with search_pdf or get_pdf_page, so view them with get_page_image.
 
+    This only finds pages with little text. Maps and illustrations on pages
+    that also have text (common in rulebooks and adventures) aren't listed:
+    scan the book with get_page_thumbnails to spot those.
+
     When asked to catalogue a document's pictures (e.g. "catalog the
     maps"), record a note for each with record_visual_note, and:
     - Name the document(s) you'll work through before starting, if the
@@ -273,6 +277,37 @@ def get_page_image(
         return _image_result(document, page_number, region)
     except ValueError as exc:
         return [f"Error: {exc}"]
+
+
+@mcp.tool(structured_output=False)
+def get_page_thumbnails(
+    document: str, first_page: int = 1, count: int = 40
+) -> list:
+    """See up to 40 pages of a PDF at once as numbered thumbnails, to find
+    which pages have maps, illustrations, portraits, or handouts, including
+    on pages that also have text, which find_visual_pages misses. Thumbnails
+    are too small to read; view a page you spot with get_page_image.
+
+    Scanning a whole book this way is cheap: about one image per 40 pages.
+
+    Args:
+        document: Document id as returned by list_pdfs.
+        first_page: First page to show (default 1).
+        count: Number of pages to show, 1 to 40 (default 40).
+    """
+    try:
+        sheet, first, last, total = _index.render_thumbnails(
+            document, first_page, count
+        )
+    except ValueError as exc:
+        return [f"Error: {exc}"]
+    caption = (
+        f"{document}, pages {first}-{last} of {total}, numbered in each "
+        "thumbnail's top-left corner."
+    )
+    if last < total:
+        caption += f" Next: first_page={last + 1}."
+    return [Image(data=sheet.data, format="jpeg"), caption]
 
 
 @mcp.tool(structured_output=False)
@@ -476,11 +511,13 @@ def _catalog_prompt(document: str, pages: str, subject: str, guidance: str) -> s
         scope = f"pages {pages.strip()}"
         find_pages = f"Work through pages {pages.strip()}."
     else:
-        scope = "all of its visual pages"
+        scope = "the whole book"
         find_pages = (
-            f'Call find_visual_pages for "{document}" to find the pages to '
-            "work through. Pictures can also sit on text-heavy pages; include "
-            "those too if you come across them."
+            f'Find the pages to work through: call find_visual_pages for '
+            f'"{document}" (pages that are mostly pictures), and scan the book '
+            "with get_page_thumbnails, 40 pages per image, to spot pictures on "
+            "pages that also have text. Say which pages you found before "
+            "viewing them."
         )
     return _CATALOG_STEPS.format(
         subject=subject,
