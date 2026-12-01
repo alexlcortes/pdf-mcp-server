@@ -202,6 +202,14 @@ def _check_page(pdf: pdfium.PdfDocument, page_number: int) -> None:
         )
 
 
+def page_count(path: Path) -> int:
+    pdf = _open(path)
+    try:
+        return len(pdf)
+    finally:
+        pdf.close()
+
+
 def page_layouts(path: Path, page_numbers: list[int]) -> list[PageLayout]:
     """Pictures on each of the given pages (1-based page numbers)."""
     pdf = _open(path)

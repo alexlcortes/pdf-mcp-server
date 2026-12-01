@@ -26,6 +26,10 @@ Claude can't read large local files directly. This server exposes a small set of
 | `list_page_images(document, page_number)` | Picture regions on a page, with positions as page fractions |
 | `get_page_image(document, page_number, region)` | The page (or a region of it, to zoom in) as an image Claude can look at |
 | `get_image(document, page_number, image_index)` | One picture from `list_page_images`, cropped and zoomed |
+| `record_visual_note(document, page_number, kind, title, description, ...)` | Save what Claude saw in a picture (map, character, handout, ...) as a searchable note |
+| `search_visual_notes(query, document, kind, max_results)` | Search saved notes, across every document by default — exact name matches first, then by meaning |
+| `list_visual_notes(document, page_number)` | List saved notes, e.g. to see which pages are already catalogued |
+| `delete_visual_note(note_id)` | Delete a note |
 
 ## Maps, artwork, and handouts
 
@@ -38,6 +42,22 @@ Text search can't see pictures, so the server also lets Claude look at pages dir
 
 Try it in Claude Desktop with e.g. "Show me the floor plan on page 1 of Blade_Runner_RPG_Fiery_Angels_Maps_231128" or "Which pages of the map pack are maps? Describe the first one."
 
+## Visual notes: cataloguing maps and art
+
+Looking at a picture costs context every time, and search can't see pictures at all. So once Claude has looked at a map, portrait, or handout, it can record a **visual note**: a kind (`map`, `character`, `creature`, `scene`, `item`, `handout`, `diagram`, `other`), a title, a description, the names it shows, and any text in it. Notes are searchable with `search_visual_notes` — "which map has a sewer entrance?", "what does Ellis Vale look like?" — and `get_pdf_page` shows a page's notes alongside its text.
+
+To catalogue a whole book, use one of the server's prompts. In Claude Desktop, open the **+** menu in the message box, choose **pdf-reader**, and pick:
+
+| Prompt | Does |
+|---|---|
+| `catalog_maps(document, pages)` | Each map: areas and how they connect, exits, hazards, the key, and all labels |
+| `catalog_art(document, pages)` | Character portraits, creatures, scenes, items: who or what, and what they look like |
+| `transcribe_handouts(document, pages)` | Each handout's full text, plus what photos show |
+
+Leave `pages` empty to work through every page `find_visual_pages` reports, or give a range such as `1-14`. Claude works in batches of about 10 pages, skips pages that already have notes, and checks in after each batch.
+
+Notes are saved to `notes/visual_notes.json` (set `PDF_MCP_NOTES_FILE` to change it). It's plain JSON you can read, edit, or back up, and it's gitignored like `pdfs/`. Unlike `.index/`, it isn't a cache: deleting it deletes the notes. (The notes' search index lives in `.index/` and is rebuilt from the file automatically.) Recording a note for the same page region again replaces the old one.
+
 ## Naming your PDFs
 
 A PDF's filename (without `.pdf`) is its document name: it's what `list_pdfs` returns and what Claude passes to every other tool. Claude sees only these names — no titles or descriptions — so keep them short and recognizable, and use the same name when you ask about a book. For example:
@@ -49,7 +69,7 @@ A PDF's filename (without `.pdf`) is its document name: it's what `list_pdfs` re
 
 Then just name the book in your question in Claude Desktop, e.g. "In FAGE, how does initiative work?" or "Look up the exact name *Opportunistic Butcher* in BREAK." If you don't name one, Claude picks from the names or searches each book in turn.
 
-Renaming or removing a PDF is safe: it's re-indexed under its new name on the next search, and the old name's index entries are deleted when the server next starts.
+Renaming or removing a PDF is safe: it's re-indexed under its new name on the next search, and the old name's index entries are deleted when the server next starts. Visual notes are kept, though, under the old name: to carry them over, replace the old name with the new one in `notes/visual_notes.json`.
 
 ## Quick Start
 

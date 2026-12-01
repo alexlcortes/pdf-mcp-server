@@ -447,6 +447,23 @@ class PDFIndex:
         self._indexed_doc_ids: set[str] = set()
         self.prune_missing_documents()
 
+    def get_collection(self, name: str):
+        """Another Chroma collection in this index, using the same embedding
+        model (e.g. for visual notes)."""
+        return self._client.get_or_create_collection(
+            name=name, embedding_function=self._embedding_fn
+        )
+
+    def check_page(self, doc_id: str, page_number: int) -> None:
+        """Raise ValueError unless the document exists and has this page.
+        Cheaper than page_count, which extracts all the text."""
+        path = self._get_document(doc_id).path
+        count = page_images.page_count(path)
+        if not 1 <= page_number <= count:
+            raise ValueError(
+                f"Page {page_number} out of range (document has {count} pages)."
+            )
+
     def prune_missing_documents(self) -> list[str]:
         """Delete indexed chunks for documents no longer in the PDF directory
         (e.g. a PDF that was renamed or removed), so they don't linger on disk.

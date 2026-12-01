@@ -8,3 +8,6 @@ __pycache__/
 # Keep the folder tracked (via .gitkeep) but never commit actual PDFs.
 pdfs/*
 !pdfs/.gitkeep
+
+# Visual notes recorded about your PDFs (your own content, like pdfs/)
+notes/

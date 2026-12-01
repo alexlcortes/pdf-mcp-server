@@ -9,14 +9,22 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from pdf_mcp_server import page_images
 from pdf_mcp_server.pdf_index import PDFIndex
+from pdf_mcp_server.visual_notes import NoteKind, VisualNote, VisualNotes
 
 PDF_DIR = Path(os.environ.get("PDF_DIR", "./pdfs")).expanduser().resolve()
 PERSIST_DIR = Path(
     os.environ.get("PDF_MCP_INDEX_DIR", "./.index")
 ).expanduser().resolve()
 
+# Visual notes are the user's work, not a cache, so they live outside the
+# (disposable) index directory.
+NOTES_FILE = Path(
+    os.environ.get("PDF_MCP_NOTES_FILE", "./notes/visual_notes.json")
+).expanduser().resolve()
+
 mcp = FastMCP("pdf-reader")
 _index = PDFIndex(pdf_dir=PDF_DIR, persist_dir=PERSIST_DIR)
+_notes = VisualNotes(NOTES_FILE, _index.get_collection("visual_notes"))
 
 
 @mcp.tool()
@@ -59,7 +67,11 @@ def get_pdf_page(document: str, page_number: int) -> str:
     """
     try:
         text = _index.get_page(document, page_number)
-        if _index.is_mostly_visual(document, page_number):
+        notes = _notes.list(document, page_number)
+        if notes:
+            text += "\n\n[Visual notes recorded for this page:\n"
+            text += "\n".join(_describe_note(note) for note in notes) + "]"
+        elif _index.is_mostly_visual(document, page_number):
             text += (
                 f"\n\n[Note: page {page_number} has little extractable text, "
                 "so it is probably a map, illustration, portrait, or handout. "
@@ -68,6 +80,13 @@ def get_pdf_page(document: str, page_number: int) -> str:
         return text
     except ValueError as exc:
         return f"Error: {exc}"
+
+
+def _describe_note(note: VisualNote) -> str:
+    line = f"- [{note.kind}] {note.title}: {note.description}"
+    if note.entities:
+        line += f" (Named: {', '.join(note.entities)})"
+    return line
 
 
 @mcp.tool()
@@ -239,6 +258,250 @@ def get_image(document: str, page_number: int, image_index: int) -> list:
         return _image_result(document, page_number, region)
     except ValueError as exc:
         return [f"Error: {exc}"]
+
+
+@mcp.tool()
+def record_visual_note(
+    document: str,
+    page_number: int,
+    kind: NoteKind,
+    title: str,
+    description: str,
+    entities: list[str] | None = None,
+    transcription: str = "",
+    tags: list[str] | None = None,
+    region: list[float] | None = None,
+) -> dict:
+    """Save what you saw in a picture (a map, character art, a handout) so it
+    can be found later with search_visual_notes without viewing it again.
+    Record a note after looking at a picture with get_page_image or
+    get_image, describing only what is actually visible.
+
+    There is one note per page region: recording again for the same page
+    and region replaces the earlier note, so use this to correct one too.
+
+    Args:
+        document: Document id as returned by list_pdfs.
+        page_number: 1-based page number.
+        kind: What the picture is: map, character, creature, scene, item,
+            handout, diagram, or other.
+        title: Short name, e.g. "Yukon Hotel floor plan" or "Ellis Vale
+            mugshot".
+        description: What it shows, specifically enough to answer questions
+            later. For maps: the area, scale, rooms/areas and how they
+            connect, exits, hazards, secret features, and the key. For
+            people and creatures: appearance, clothing, gear, mood.
+        entities: Names of people, places, items, and labeled areas it
+            shows, spelled as in the picture or its caption.
+        transcription: Text visible in the picture (labels, handout text),
+            copied exactly.
+        tags: Optional extra keywords (e.g. "rooftop", "sewer", "spoiler").
+        region: The part of the page the note is about, as
+            [x0, y0, x1, y1] page fractions (copy it from list_page_images
+            or the region you viewed). Omit for the whole page.
+    """
+    try:
+        _index.check_page(document, page_number)
+        if region is not None:
+            region = list(page_images.validate_region(region))
+        note, replaced = _notes.record(
+            document,
+            page_number,
+            kind,
+            title,
+            description,
+            entities=entities,
+            transcription=transcription,
+            tags=tags,
+            region=region,
+        )
+        return {"id": note.id, "status": "updated" if replaced else "created"}
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def search_visual_notes(
+    query: str,
+    document: str | None = None,
+    kind: NoteKind | None = None,
+    max_results: int = 8,
+) -> dict:
+    """Search the notes recorded about maps, artwork, and handouts: e.g.
+    "which map has a sewer entrance", "what does Ellis Vale look like", or
+    a name. Pictures aren't covered by search_pdf, so use this for anything
+    visual. Exact matches of the query (e.g. a name) come first, then the
+    most similar notes.
+
+    Args:
+        query: What to look for.
+        document: Optional document id to search within; omit to search
+            every document.
+        kind: Optional filter: map, character, creature, scene, item,
+            handout, diagram, or other.
+        max_results: Maximum number of notes to return (default 8).
+
+    If nothing relevant comes back, the picture may not have been
+    catalogued yet: find_visual_pages and get_page_image can still find it.
+    """
+    try:
+        results = _notes.search(
+            query, document=document, kind=kind, max_results=max_results
+        )
+        return {"results": results}
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def list_visual_notes(
+    document: str | None = None, page_number: int | None = None
+) -> dict:
+    """List recorded visual notes (id, page, kind, title), e.g. to see
+    which pages of a document have already been catalogued.
+
+    Args:
+        document: Optional document id; omit to list notes for every
+            document.
+        page_number: Optional page to list notes for.
+    """
+    notes = _notes.list(document, page_number)
+    return {
+        "count": len(notes),
+        "notes": [
+            {
+                "id": n.id,
+                "document": n.document,
+                "page": n.page,
+                "region": n.region,
+                "kind": n.kind,
+                "title": n.title,
+            }
+            for n in notes
+        ],
+    }
+
+
+@mcp.tool()
+def delete_visual_note(note_id: str) -> dict:
+    """Delete a visual note, e.g. one recorded for a decorative picture or
+    the wrong page. To correct a note, record it again instead.
+
+    Args:
+        note_id: The note's id, from list_visual_notes or
+            search_visual_notes.
+    """
+    try:
+        note = _notes.delete(note_id)
+        return {"deleted": note.id, "title": note.title}
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+_CATALOG_STEPS = """\
+Catalogue {subject} in the PDF "{document}" ({scope}).
+
+How to work:
+1. {find_pages}
+2. Call list_visual_notes for "{document}" and skip pages that already have
+   notes, unless asked to redo them.
+3. For each page: call get_page_image to see it. Use list_page_images and
+   get_image, or a smaller region, to zoom in where detail matters. Call
+   get_pdf_page for the page's caption or nearby text, to get names right.
+4. Record one note per distinct picture with record_visual_note, passing
+   the region you looked at (omit it for a whole-page picture). Skip
+   decorative borders, backgrounds, and ornaments.
+5. Work in batches of about 10 pages. After each batch, report what you
+   recorded in a line per note and ask whether to continue.
+
+{guidance}
+Describe only what you can see or what the book's text states; if a
+label is unreadable even zoomed in, say so rather than guessing.
+"""
+
+
+def _catalog_prompt(document: str, pages: str, subject: str, guidance: str) -> str:
+    if pages.strip():
+        scope = f"pages {pages.strip()}"
+        find_pages = f"Work through pages {pages.strip()}."
+    else:
+        scope = "all of its visual pages"
+        find_pages = (
+            f'Call find_visual_pages for "{document}" to find the pages to '
+            "work through. Pictures can also sit on text-heavy pages; include "
+            "those too if you come across them."
+        )
+    return _CATALOG_STEPS.format(
+        subject=subject,
+        document=document,
+        scope=scope,
+        find_pages=find_pages,
+        guidance=guidance,
+    )
+
+
+@mcp.prompt()
+def catalog_maps(document: str, pages: str = "") -> str:
+    """Walk through a PDF's maps and record a searchable note for each."""
+    return _catalog_prompt(
+        document,
+        pages,
+        "the maps",
+        """\
+For each map, use kind "map" and record:
+- title: what the map is of (e.g. "Yukon Hotel, room 314 floor plan").
+- description: the area shown; scale and orientation if given; each
+  labeled room or area and what is in it; how areas connect (doors,
+  stairs, ladders, roads); entrances and exits; hazards, traps, secret
+  doors; anything notable for play (cover, vantage points, loot).
+- entities: every place name, labeled area, and map key entry.
+- transcription: all text on the map, including the key, exactly.
+""",
+    )
+
+
+@mcp.prompt()
+def catalog_art(document: str, pages: str = "") -> str:
+    """Walk through a PDF's illustrations and portraits and record a
+    searchable note for each."""
+    return _catalog_prompt(
+        document,
+        pages,
+        "the artwork (character portraits, creatures, scenes, and items)",
+        """\
+For each picture, use kind "character", "creature", "scene", or "item" and
+record:
+- title: who or what it depicts; take the name from the caption or the
+  page text when there is one (e.g. "Ellis Vale mugshot").
+- description: appearance (build, face, hair, clothing, gear, notable
+  marks), pose and mood; for scenes, the setting and what is happening.
+  Write it so it could be read aloud to players or used to recognise
+  the subject later.
+- entities: names of the people, creatures, places, and items shown.
+- tags: e.g. "portrait", "NPC", "villain", "player handout".
+""",
+    )
+
+
+@mcp.prompt()
+def transcribe_handouts(document: str, pages: str = "") -> str:
+    """Walk through a PDF's player handouts and record each one's full text
+    and contents."""
+    return _catalog_prompt(
+        document,
+        pages,
+        "the player handouts (letters, newspapers, photos, records, notes)",
+        """\
+For each handout, use kind "handout" and record:
+- title: what it is (e.g. "Crime scene photo, Sector 5, 06-08-2037").
+- transcription: all of its text, exactly and in reading order; zoom in
+  to read small print.
+- description: what it is, what it shows (describe photos in detail:
+  people, objects, and clues visible), and anything it reveals.
+- entities: people, places, organisations, and items it mentions or
+  shows.
+""",
+    )
 
 
 def main() -> None:

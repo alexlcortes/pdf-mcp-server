@@ -1,9 +1,14 @@
 import asyncio
 import base64
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from pdf_mcp_server.page_images import PageLayout, PictureRegion, RenderedImage
+from pdf_mcp_server.visual_notes import VisualNotes
+from test_visual_notes import FakeCollection
 
 # server builds a real PDFIndex (Chroma + embedding model) at import time.
 with mock.patch("pdf_mcp_server.pdf_index.PDFIndex"):
@@ -32,8 +37,22 @@ class ListPdfsTests(unittest.TestCase):
 
 
 
-def call_tool(index: mock.Mock, name: str, args: dict) -> list:
-    with mock.patch.object(server, "_index", index):
+# Removed when the test process exits.
+_NOTES_ROOT = tempfile.TemporaryDirectory()
+
+
+def empty_notes() -> VisualNotes:
+    temp_dir = tempfile.mkdtemp(dir=_NOTES_ROOT.name)
+    return VisualNotes(Path(temp_dir) / "visual_notes.json", FakeCollection())
+
+
+def call_tool(
+    index: mock.Mock, name: str, args: dict, notes: VisualNotes | None = None
+) -> list:
+    with (
+        mock.patch.object(server, "_index", index),
+        mock.patch.object(server, "_notes", notes or empty_notes()),
+    ):
         result = asyncio.run(server.mcp.call_tool(name, args))
     # Tools with structured output return (content, structured); others
     # return the content alone.
@@ -146,6 +165,119 @@ class GetPdfPageTests(unittest.TestCase):
         )
 
         self.assertEqual(content[0].text, "Initiative works like this.")
+
+
+    def test_includes_visual_notes_recorded_for_the_page(self) -> None:
+        index = mock.Mock()
+        index.get_page.return_value = "Map A"
+        notes = empty_notes()
+        notes.record(
+            "Maps",
+            2,
+            "map",
+            "Runciter's Zoo floor plan",
+            "Animal enclosures around a central office.",
+            entities=["Runciter's Zoological"],
+        )
+
+        content = call_tool(
+            index, "get_pdf_page", {"document": "Maps", "page_number": 2}, notes
+        )
+
+        self.assertIn("[Visual notes recorded for this page:", content[0].text)
+        self.assertIn(
+            "- [map] Runciter's Zoo floor plan: Animal enclosures around a "
+            "central office. (Named: Runciter's Zoological)",
+            content[0].text,
+        )
+
+
+class VisualNoteToolTests(unittest.TestCase):
+    def test_records_then_finds_a_note(self) -> None:
+        index = mock.Mock()
+        notes = empty_notes()
+
+        recorded = call_tool(
+            index,
+            "record_visual_note",
+            {
+                "document": "Mugshots",
+                "page_number": 2,
+                "kind": "character",
+                "title": "Ellis Vale mugshot",
+                "description": "Gaunt man with a shaved head.",
+                "entities": ["Ellis Vale"],
+                "region": [0, 0, 1, 0.5],
+            },
+            notes,
+        )
+        found = call_tool(
+            index, "search_visual_notes", {"query": "Ellis Vale"}, notes
+        )
+
+        index.check_page.assert_called_once_with("Mugshots", 2)
+        status = json.loads(recorded[0].text)
+        self.assertEqual(status["status"], "created")
+        results = json.loads(found[0].text)["results"]
+        self.assertEqual([r["id"] for r in results], [status["id"]])
+        self.assertEqual(results[0]["region"], [0, 0, 1, 0.5])
+
+    def test_rejects_a_page_outside_the_document(self) -> None:
+        index = mock.Mock()
+        index.check_page.side_effect = ValueError("Page 99 out of range")
+        notes = empty_notes()
+
+        content = call_tool(
+            index,
+            "record_visual_note",
+            {
+                "document": "Maps",
+                "page_number": 99,
+                "kind": "map",
+                "title": "t",
+                "description": "d",
+            },
+            notes,
+        )
+
+        self.assertEqual(json.loads(content[0].text), {"error": "Page 99 out of range"})
+        self.assertEqual(notes.list(), [])
+
+    def test_lists_and_deletes_notes(self) -> None:
+        notes = empty_notes()
+        note, _ = notes.record("Maps", 1, "map", "Hotel", "A hotel room.")
+
+        listed = call_tool(
+            mock.Mock(), "list_visual_notes", {"document": "Maps"}, notes
+        )
+        deleted = call_tool(
+            mock.Mock(), "delete_visual_note", {"note_id": note.id}, notes
+        )
+
+        self.assertEqual(json.loads(listed[0].text)["count"], 1)
+        self.assertEqual(json.loads(deleted[0].text)["deleted"], note.id)
+        self.assertEqual(notes.list(), [])
+
+
+class CatalogPromptTests(unittest.TestCase):
+    def get_prompt(self, name: str, args: dict) -> str:
+        result = asyncio.run(server.mcp.get_prompt(name, args))
+        return result.messages[0].content.text
+
+    def test_without_pages_starts_from_find_visual_pages(self) -> None:
+        text = self.get_prompt("catalog_maps", {"document": "Maps"})
+
+        self.assertIn('Call find_visual_pages for "Maps"', text)
+        self.assertIn("record_visual_note", text)
+        self.assertIn('use kind "map"', text)
+
+    def test_with_pages_works_through_those_pages(self) -> None:
+        for name in ("catalog_maps", "catalog_art", "transcribe_handouts"):
+            with self.subTest(prompt=name):
+                text = self.get_prompt(name, {"document": "BR", "pages": "3-7"})
+
+                self.assertIn("Work through pages 3-7.", text)
+                self.assertNotIn("find_visual_pages", text)
 
 
 if __name__ == "__main__":
