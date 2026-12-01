@@ -352,6 +352,15 @@ class CatalogPromptTests(unittest.TestCase):
         self.assertIn("record_visual_note", text)
         self.assertIn('use kind "map"', text)
 
+    def test_catalog_maps_defines_maps_and_their_type_tags(self) -> None:
+        text = self.get_prompt("catalog_maps", {"document": "Ring"})
+
+        self.assertIn("What counts as a map: a picture of physical space", text)
+        self.assertIn("crime boards", text)
+        self.assertIn('kind\n"diagram"', text)
+        for tag in ("world map", "floor plan", "hex map", "point-crawl"):
+            self.assertIn(tag, text)
+
     def test_with_pages_works_through_those_pages(self) -> None:
         for name in ("catalog_maps", "catalog_art", "transcribe_handouts"):
             with self.subTest(prompt=name):

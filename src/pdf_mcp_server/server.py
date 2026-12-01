@@ -368,7 +368,14 @@ def record_visual_note(
         document: Document id as returned by list_pdfs.
         page_number: 1-based page number.
         kind: What the picture is: map, character, creature, scene, item,
-            handout, diagram, or other.
+            handout, diagram, or other. A map shows physical space: where
+            places are relative to each other or how to get between them,
+            to scale or not (world, region, settlement, floor plan, battle,
+            hex, and point-crawl maps). Connections that aren't spatial
+            (factions, leads, crime boards, procedures) are a diagram, and a
+            view of a place is a scene. Tag maps with their type: world map,
+            regional map, settlement map, floor plan, battle map, hex map,
+            point-crawl, or strip map.
         title: Short name, e.g. "Yukon Hotel floor plan" or "Ellis Vale
             mugshot".
         description: What it shows, specifically enough to answer questions
@@ -536,6 +543,15 @@ def catalog_maps(document: str, pages: str = "") -> str:
         pages,
         "the maps",
         """\
+What counts as a map: a picture of physical space, showing where places
+are relative to each other or how to get between them, whether or not
+it's to scale. That includes world and regional maps, settlement and city
+maps, building and dungeon floor plans, battle maps with zones or a grid,
+hex maps, point-crawl maps (places joined by paths), and strip maps of a
+route. It doesn't include pictures of non-spatial connections such as
+faction webs, crime boards, or procedure flowcharts (record those as kind
+"diagram" only if asked), or art showing a view of a place (kind "scene").
+
 For each map, use kind "map" and record:
 - title: what the map is of (e.g. "Yukon Hotel, room 314 floor plan").
 - description: the area shown; scale and orientation if given; each
@@ -544,6 +560,9 @@ For each map, use kind "map" and record:
   doors; anything notable for play (cover, vantage points, loot).
 - entities: every place name, labeled area, and map key entry.
 - transcription: all text on the map, including the key, exactly.
+- tags: its type, one or more of: world map, regional map, settlement
+  map, floor plan, battle map, hex map, point-crawl, strip map. Add
+  others that help find it (e.g. "player handout", "GM only").
 """,
     )
 
