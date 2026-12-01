@@ -1,6 +1,6 @@
 # pdf-mcp-server
 
-A local [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that lets Claude Desktop semantically search and read a local PDF file to answer questions about it.
+A local [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that lets Claude Desktop search and read your own PDFs (built for tabletop RPG rulebooks, maps, and handouts) and answer questions from what's actually in them. It also lets Claude look at maps and artwork and keep searchable notes about them. Everything runs on your computer. To install it, see [Setup](#setup).
 
 ## Why
 
@@ -73,62 +73,141 @@ Then just name the book in your question in Claude Desktop, e.g. "In FAGE, how d
 
 Renaming or removing a PDF is safe: it's re-indexed under its new name on the next search, and the old name's index entries are deleted when the server next starts. Visual notes are kept, though, under the old name: to carry them over, replace the old name with the new one in `notes/visual_notes.json`.
 
-## Quick Start
+## Setup
 
-1. **Install dependencies**
-   ```bash
-   uv sync
-   ```
-2. **Add your PDFs**
-   Copy the PDFs you want to query into `pdfs/` (this folder is gitignored — PDFs are your own content, not part of the repo). Give each a short name — see [Naming your PDFs](#naming-your-pdfs).
-3. **Test it locally with MCP Inspector** (a browser UI for calling tools directly, before involving Claude)
-   ```bash
-   uv run mcp dev src/pdf_mcp_server/server.py
-   ```
-   Open the URL printed in the terminal, click **Connect**, then go to the **Tools** tab and try `list_pdfs` to confirm your PDF is detected. Stop this process (Ctrl+C) once you're done testing.
-4. **Find your absolute project path and `uv` path** (needed for the next step)
-   ```bash
-   pwd            # your project path
-   which uv       # your uv path
-   ```
-5. **Register the server with Claude Desktop**
-   Add an entry to `~/Library/Application Support/Claude/claude_desktop_config.json` (create the file if it doesn't exist) using the absolute paths from step 4 — see [Connecting to Claude Desktop](#connecting-to-claude-desktop) below for the exact JSON.
-6. **Fully quit and reopen Claude Desktop**
-   It only reads the config file at launch, so a config edit while it's running won't take effect until you restart.
-7. **Verify the connection**
-   In Claude Desktop, check the tools/plug icon in the chat UI — `pdf-reader` should appear as a connected server with its tools listed. Ask Claude a question about your PDF to confirm it calls `search_pdf` and answers using real content.
+Everything runs on your own computer: the server reads PDFs from a local folder, and the app you chat in starts it directly. It never opens a network port. The only download after installation is the search model, once.
 
-## Running locally (for testing)
+### Requirements
 
+- **macOS.** That's where it's tested; Windows may work (see step 6) but hasn't been tried.
+- **[uv](https://docs.astral.sh/uv/)**, the Python package manager used to install and run the server. It also installs a suitable Python (3.12+) for you. Install it with `brew install uv`, or:
+  ```bash
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  ```
+- **git**, to download the code (`xcode-select --install` provides it on macOS).
+- **[Claude Desktop](https://claude.ai/download)**, or another app that can run local MCP servers (see [Other apps](#other-apps)).
+- About **1.5 GB of disk** for dependencies and the search model, plus room for the search index, which grows with the amount of text (about 125 MB for twenty rulebooks).
 
-Use the MCP Inspector to call tools manually in a browser before wiring into Claude Desktop:
+### 1. Download the code
+
+```bash
+git clone https://github.com/alexlcortes/pdf-mcp-server.git
+cd pdf-mcp-server
+```
+
+### 2. Install dependencies
+
+```bash
+uv sync
+```
+
+This creates a `.venv/` folder in the project with everything the server needs (about 1.2 GB, mostly PyTorch for the search model).
+
+### 3. Download the search model (once)
+
+```bash
+uv run python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
+```
+
+This fetches the small embedding model used for search (under 200 MB) into `~/.cache/huggingface/`. Doing it now, rather than letting the server fetch it the first time Claude Desktop starts it, avoids a slow first launch that can time out.
+
+### 4. Add your PDFs
+
+Copy your PDFs into the `pdfs/` folder. It's gitignored: your books stay out of the repository. Give each file a short, recognizable name, because the filename is what you and Claude call the book. See [Naming your PDFs](#naming-your-pdfs).
+
+### 5. Optional: try the tools in a browser
+
+The MCP Inspector lets you call the tools by hand before involving Claude. It needs [Node.js](https://nodejs.org/) (`brew install node`).
+
 ```bash
 uv run mcp dev src/pdf_mcp_server/server.py
 ```
 
-## Connecting to Claude Desktop
+Open the URL it prints, click **Connect**, go to the **Tools** tab, and run `list_pdfs` to check your PDFs are found. Stop it with Ctrl+C when you're done.
 
-Add this to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), using **absolute paths** since Claude Desktop launches the server with its own working directory and minimal environment:
+### 6. Connect it to Claude Desktop
+
+Find the two paths the config needs:
+
+```bash
+which uv   # the uv path, e.g. /Users/you/.local/bin/uv or /opt/homebrew/bin/uv
+pwd        # the project path (run this inside pdf-mcp-server)
+```
+
+Open Claude Desktop's config file, creating it if it doesn't exist. In Claude Desktop, **Settings → Developer → Edit Config** opens it, or find it at:
+
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+
+Add this, with your two paths. Use full paths: Claude Desktop starts the server without your terminal's settings, so a bare `uv` or a `~/` path won't be found.
 
 ```json
 {
   "mcpServers": {
     "pdf-reader": {
       "command": "/absolute/path/to/uv",
-      "args": [
-        "--directory", "/absolute/path/to/pdf-mcp-server",
-        "run", "pdf-mcp-server"
-      ],
+      "args": ["--directory", "/absolute/path/to/pdf-mcp-server", "run", "pdf-mcp-server"],
       "env": {
-        "PDF_DIR": "/absolute/path/to/pdf-mcp-server/pdfs",
-        "PDF_MCP_INDEX_DIR": "/absolute/path/to/pdf-mcp-server/.index"
+        "HF_HUB_OFFLINE": "1"
       }
     }
   }
 }
 ```
 
-Fully quit and reopen Claude Desktop afterward — it only reads this file at launch.
+If the file already has an `mcpServers` section, add the `"pdf-reader": { ... }` entry inside it alongside the others.
+
+`HF_HUB_OFFLINE` stops the server checking Hugging Face for model updates every time it starts, so after step 3 it never goes online. Leave it out if you skipped step 3. To keep your PDFs, index, or notes somewhere other than the project folder, add the settings from [Configuration](#configuration) to `env`.
+
+### 7. Restart Claude Desktop and check
+
+Fully quit Claude Desktop (**Claude → Quit**, not just closing the window) and reopen it. It reads the config only at launch.
+
+- `pdf-reader` should appear in the tools menu in the message box, with its tools listed.
+- Ask "What PDFs do you have?" and Claude should call `list_pdfs`.
+- The first launch indexes every PDF in the background: a few minutes for a shelf of rulebooks (about 7 for twenty). You can ask questions meanwhile; books not indexed yet are reported as still indexing, and naming a book searches it right away.
+
+If `pdf-reader` doesn't appear, or shows an error, open **Settings → Developer**. The server's log is in `~/Library/Logs/Claude/mcp-server-pdf-reader.log` on macOS. The usual causes are a wrong path in the config or skipping `uv sync`.
+
+### Other apps
+
+Any app that runs local MCP servers over stdio can use the same command. For Claude Code, run this inside the project folder:
+
+```bash
+claude mcp add pdf-reader -e HF_HUB_OFFLINE=1 -- uv --directory "$(pwd)" run pdf-mcp-server
+```
+
+Apps that use a JSON config (Cursor, Windsurf, LM Studio, and others) take the same `command`, `args`, and `env` as the Claude Desktop entry above. Apps share the PDFs, index, and visual notes, so maps catalogued in one are searchable from another. The map and art tools need a model that can see images, and not every app supports the cataloguing prompts; typed requests work everywhere.
+
+### Configuration
+
+Set these in the config's `env` section. Relative paths are resolved from the project folder.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `PDF_DIR` | `./pdfs` | Folder the PDFs are read from |
+| `PDF_MCP_INDEX_DIR` | `./.index` | Search index. A cache: safe to delete, it's rebuilt |
+| `PDF_MCP_NOTES_FILE` | `./notes/visual_notes.json` | Visual notes. Not a cache: back it up |
+| `PDF_MCP_BACKGROUND_INDEX` | `1` | `0` indexes a book only when it's first searched |
+| `HF_HUB_OFFLINE` | unset | `1` keeps the server from contacting Hugging Face at startup |
+
+### Updating
+
+```bash
+cd pdf-mcp-server
+git pull
+uv sync
+```
+
+Then restart Claude Desktop. If an update changes how text is extracted, the server re-indexes your books in the background on the next start; your visual notes are kept.
+
+### Running the tests
+
+```bash
+uv run python -m unittest discover -s tests
+```
+
+The tests build small PDFs of their own, so they don't need your books or the search model.
 
 ## Known limitations (v1)
 
@@ -137,3 +216,7 @@ Fully quit and reopen Claude Desktop afterward — it only reads this file at la
 - Semantic search uses a small local model that matches meaning loosely. Across many books, a big book can outrank the right small one, and version numbers or codes ("5.2.1") count for little: describe what you're after ("revised rules for monster actions"), name the book, or use `find_exact_text` for exact terms.
 - `list_page_images` reports picture *regions*, not what they show: decorative page borders and frames are listed alongside real illustrations. Claude has to look to tell them apart.
 - The "mostly visual" check is a word count, so a page with a large illustration *and* plenty of text isn't flagged; Claude can still view any page with `get_page_image`.
+
+## License
+
+The code is under the [MIT License](LICENSE). It covers this server only: the PDFs you use with it, and any notes made from them, remain under their publishers' terms.
