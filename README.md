@@ -9,7 +9,7 @@ Claude can't read large local files directly. This server exposes a small set of
 ## How it works
 
 1. When the server starts, it indexes every PDF in the background, smallest first (a book that's already indexed is skipped in a moment). For each, it extracts text per page (`pdfplumber`, falling back to `pypdf`), cleans up extraction artifacts, and splits it into overlapping chunks.
-2. Each chunk is embedded locally using `sentence-transformers` (`all-MiniLM-L6-v2` — no API key, runs offline) and stored in a persistent [Chroma](https://www.trychroma.com/) vector database (`.index/`), keyed by document + content hash so it only re-indexes when the PDF actually changes.
+2. Each chunk is embedded locally using `sentence-transformers` (`all-MiniLM-L6-v2` — no API key, runs offline) and stored in a persistent [Chroma](https://www.trychroma.com/) vector database (`.index/`), keyed by document + content hash so it only re-indexes when the PDF actually changes. The extracted page text is saved there too (`.index/text/`), so later runs read a book's text back in a moment instead of re-extracting it.
 3. Claude calls `search_pdf` with a natural-language query — for one book, a list of books, or all of them at once — gets back the most semantically relevant chunks (with document and page numbers), and uses that to answer your question.
 
 Indexing every book takes a while the first time (about 7 minutes for ~20 rulebooks on an M-series Mac) and again after an update that changes text extraction, but searches don't wait for it: a search across several books returns results from those already indexed and lists the rest under `still_indexing`. Searching a single book by name indexes it right away if needed. To index only on first search instead, set `PDF_MCP_BACKGROUND_INDEX` to `0`.
@@ -20,7 +20,7 @@ Indexing every book takes a while the first time (about 7 minutes for ~20 rulebo
 |---|---|
 | `list_pdfs` | List available documents (filenames without `.pdf`) |
 | `search_pdf(query, document, max_results)` | Semantic search over one book, a list of books, or (no `document`) all of them, ranked together; returns document, text, page range, and relevance score |
-| `find_exact_text(document, phrase, max_results)` | Literal, case-insensitive phrase search across every page — catches exact proper nouns (item/faction/NPC names) semantic search can miss |
+| `find_exact_text(phrase, document, max_results)` | Literal, case-insensitive phrase search over one book, a list, or (no `document`) all of them — catches exact proper nouns (item/faction/NPC names) semantic search can miss, with a count of matches per book |
 | `get_pdf_page(document, page_number)` | Raw extracted text of one page |
 | `get_pdf_summary(document, max_pages)` | Text of the first few pages, for a quick overview |
 | `get_pdf_page_count(document)` | Total page count |
@@ -186,7 +186,7 @@ Set these in the config's `env` section. Relative paths are resolved from the pr
 | Setting | Default | What it does |
 |---|---|---|
 | `PDF_DIR` | `./pdfs` | Folder the PDFs are read from |
-| `PDF_MCP_INDEX_DIR` | `./.index` | Search index. A cache: safe to delete, it's rebuilt |
+| `PDF_MCP_INDEX_DIR` | `./.index` | Search index and extracted text. A cache: safe to delete, it's rebuilt |
 | `PDF_MCP_NOTES_FILE` | `./notes/visual_notes.json` | Visual notes. Not a cache: back it up |
 | `PDF_MCP_BACKGROUND_INDEX` | `1` | `0` indexes a book only when it's first searched |
 | `HF_HUB_OFFLINE` | unset | `1` keeps the server from contacting Hugging Face at startup |

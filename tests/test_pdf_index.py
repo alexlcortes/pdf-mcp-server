@@ -11,6 +11,7 @@ from pdf_mcp_server.pdf_index import (
     PDFIndex,
     _extract_page_text,
     _find_gutter,
+    _text_cache_files,
 )
 
 
@@ -357,6 +358,110 @@ class SearchTests(unittest.TestCase):
 
         self.assertEqual(read.call_count, 2)
         self.assertNotEqual(first, second)
+
+
+class ExactSearchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        root = Path(temp_dir.name)
+        self.pdf_dir = root / "pdfs"
+        self.pdf_dir.mkdir()
+        self.text_dir = root / "index" / "text"
+        self.write("Adventure", ["Lok Tang runs the Yukon Hotel.", "Lok Tang is old."])
+        self.write("CoreRules", ["Nobody here.", "Ask Lok Tang about rooms."])
+        self.write("Maps", ["Yukon Hotel floor plan."])
+        self.index = self.new_index()
+
+    def write(self, name: str, pages: list[str]) -> Path:
+        return build_pdf(
+            self.pdf_dir / f"{name}.pdf",
+            [PageSpec(texts=[TextSpec(text, 72, 700)]) for text in pages],
+        )
+
+    def new_index(self) -> PDFIndex:
+        index = object.__new__(PDFIndex)
+        index.pdf_dir = self.pdf_dir
+        index._init_state(text_dir=self.text_dir)
+        index._collection = FakeChunks()
+        return index
+
+    def load_all_text(self, index: PDFIndex) -> None:
+        for doc_id in index.list_documents():
+            index._get_document(doc_id).pages
+
+    def test_searches_every_document_taking_turns(self) -> None:
+        self.load_all_text(self.index)
+
+        response = self.index.keyword_search("lok tang", max_results=2)
+
+        self.assertEqual(
+            [(r["document"], r["page"]) for r in response["results"]],
+            [("Adventure", 1), ("CoreRules", 2)],
+        )
+        self.assertEqual(
+            response["matches_per_document"], {"Adventure": 2, "CoreRules": 1}
+        )
+        self.assertIn(
+            "Lok Tang runs the Yukon Hotel.", response["results"][0]["snippet"]
+        )
+
+    def test_single_document_is_read_right_away(self) -> None:
+        response = self.index.keyword_search("yukon hotel", ["Maps"])
+
+        self.assertEqual([r["page"] for r in response["results"]], [1])
+        self.assertNotIn("still_indexing", response)
+
+    def test_documents_without_text_yet_are_queued(self) -> None:
+        self.index._get_document("Adventure").pages
+
+        with mock.patch.object(self.index, "request_indexing") as queue:
+            response = self.index.keyword_search("yukon hotel")
+
+        queue.assert_called_once_with(["CoreRules", "Maps"])
+        self.assertEqual(response["still_indexing"], ["CoreRules", "Maps"])
+        self.assertEqual([r["document"] for r in response["results"]], ["Adventure"])
+
+    def test_rejects_an_empty_phrase(self) -> None:
+        with self.assertRaises(ValueError):
+            self.index.keyword_search("  ", ["Maps"])
+
+    def test_text_is_cached_for_the_next_server_run(self) -> None:
+        self.load_all_text(self.index)
+        restarted = self.new_index()
+
+        with mock.patch.object(
+            PDFDocument, "_extract_pages", side_effect=AssertionError("re-extracted")
+        ):
+            response = restarted.keyword_search("lok tang")
+
+        self.assertNotIn("still_indexing", response)
+        self.assertEqual(sum(response["matches_per_document"].values()), 3)
+
+    def test_a_changed_pdf_is_read_again(self) -> None:
+        self.assertEqual(self.index.get_page("Maps", 1), "Yukon Hotel floor plan.")
+        old_cache = _text_cache_files(self.text_dir, "Maps")
+
+        self.write("Maps", ["Runciter Zoological floor plan."])
+
+        self.assertEqual(
+            self.index.get_page("Maps", 1), "Runciter Zoological floor plan."
+        )
+        new_cache = _text_cache_files(self.text_dir, "Maps")
+        self.assertEqual(len(new_cache), 1)
+        self.assertNotEqual(new_cache, old_cache)
+
+    def test_removed_pdfs_lose_their_cached_text(self) -> None:
+        self.load_all_text(self.index)
+        self.index._collection.add(
+            ["x"], ["text"], [{"doc_id": "Maps", "content_hash": "h"}]
+        )
+        (self.pdf_dir / "Maps.pdf").unlink()
+
+        self.index.prune_missing_documents()
+
+        self.assertEqual(_text_cache_files(self.text_dir, "Maps"), [])
+        self.assertEqual(len(_text_cache_files(self.text_dir, "Adventure")), 1)
 
 
 if __name__ == "__main__":

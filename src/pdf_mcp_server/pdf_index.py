@@ -6,8 +6,11 @@ can be semantically searched.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import re
+import tempfile
 import threading
 from collections import deque
 from dataclasses import dataclass
@@ -328,13 +331,38 @@ class Chunk:
     text: str
 
 
-class PDFDocument:
-    """Extracted, page-indexed text for a single PDF."""
+def _text_cache_files(cache_dir: Path, doc_id: str) -> list[Path]:
+    """Text cache files for a document: "<doc_id>--<16 hex>.json"."""
+    if not cache_dir.is_dir():
+        return []
+    pattern = re.compile(re.escape(doc_id) + r"--[0-9a-f]{16}\.json")
+    return [p for p in cache_dir.iterdir() if pattern.fullmatch(p.name)]
 
-    def __init__(self, doc_id: str, path: Path):
+
+class PDFDocument:
+    """Extracted, page-indexed text for a single PDF.
+
+    Extracting a long book takes up to a minute, so the text is saved to
+    text_cache (when given) and read back from there by later server runs.
+    The cache file's name includes the PDF's content hash, so a changed PDF
+    never reuses stale text.
+    """
+
+    def __init__(
+        self,
+        doc_id: str,
+        path: Path,
+        text_cache: Path | None = None,
+        stamp: tuple[int, int] | None = None,
+    ):
         self.doc_id = doc_id
         self.path = path
+        self.text_cache = text_cache
+        # (size, mtime_ns) of the PDF this object was made for, so the index
+        # can tell when the file has changed under it.
+        self.stamp = stamp
         self._pages: list[str] | None = None
+        self._normalized: list[str] | None = None
         # Background indexing and tool calls can ask for the text at once;
         # extract it only once.
         self._lock = threading.Lock()
@@ -344,8 +372,55 @@ class PDFDocument:
         if self._pages is None:
             with self._lock:
                 if self._pages is None:
-                    self._pages = self._extract_pages()
+                    self._pages = self._load_cached_pages() or self._extract_and_cache()
         return self._pages
+
+    def has_text(self) -> bool:
+        """Whether the text is available without extracting it."""
+        return self._pages is not None or bool(
+            self.text_cache and self.text_cache.exists()
+        )
+
+    @property
+    def normalized_pages(self) -> list[str]:
+        """Pages normalized for literal matching (see _normalize_for_match)."""
+        if self._normalized is None:
+            self._normalized = [_normalize_for_match(page) for page in self.pages]
+        return self._normalized
+
+    def _load_cached_pages(self) -> list[str] | None:
+        if not self.text_cache:
+            return None
+        try:
+            data = json.loads(self.text_cache.read_text(encoding="utf-8"))
+            return list(data["pages"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _extract_and_cache(self) -> list[str]:
+        pages = self._extract_pages()
+        if self.text_cache:
+            try:
+                self._write_cache(pages)
+            except OSError:
+                logger.exception("Couldn't save extracted text for %s", self.doc_id)
+        return pages
+
+    def _write_cache(self, pages: list[str]) -> None:
+        cache_dir = self.text_cache.parent
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(dir=cache_dir, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"doc_id": self.doc_id, "pages": pages}, handle)
+            os.replace(temp_path, self.text_cache)
+        except BaseException:
+            Path(temp_path).unlink(missing_ok=True)
+            raise
+        # Drop text cached for earlier versions of this PDF.
+        for old in _text_cache_files(cache_dir, self.doc_id):
+            if old != self.text_cache:
+                old.unlink(missing_ok=True)
 
     def _extract_pages(self) -> list[str]:
         pages: list[str] = []
@@ -453,12 +528,14 @@ class PDFIndex:
         self._collection = self._client.get_or_create_collection(
             name="pdf_chunks", embedding_function=self._embedding_fn
         )
-        self._init_state()
+        self._init_state(text_dir=persist_dir / "text")
         self.prune_missing_documents()
 
-    def _init_state(self) -> None:
+    def _init_state(self, text_dir: Path | None = None) -> None:
         """In-memory state, separate from __init__ so tests can build an
-        index around a fake collection."""
+        index around a fake collection. text_dir holds extracted page text
+        (None disables the cache)."""
+        self._text_dir = text_dir
         self._documents: dict[str, PDFDocument] = {}
         self._indexed_doc_ids: set[str] = set()
         # Guards the dicts below and _documents; per-document locks stop two
@@ -509,6 +586,10 @@ class PDFIndex:
         )
         if stale:
             self._collection.delete(where={"doc_id": {"$in": stale}})
+        if self._text_dir is not None:
+            for doc_id in set(indexed_doc_ids) - set(self.list_documents()):
+                for cached in _text_cache_files(self._text_dir, doc_id or ""):
+                    cached.unlink(missing_ok=True)
         return stale
 
     def _doc_id_for_path(self, path: Path) -> str:
@@ -529,10 +610,23 @@ class PDFIndex:
             raise ValueError(
                 f"Document '{doc_id}' is outside the PDF directory."
             ) from exc
+        stat = path.stat()
+        stamp = (stat.st_size, stat.st_mtime_ns)
         with self._lock:
-            if doc_id not in self._documents:
-                self._documents[doc_id] = PDFDocument(doc_id, path)
-            return self._documents[doc_id]
+            document = self._documents.get(doc_id)
+        if document is not None and document.stamp == stamp:
+            return document
+        # New, or the PDF changed since its text was loaded.
+        text_cache = None
+        if self._text_dir is not None:
+            content_hash = self._content_hash(path)
+            text_cache = self._text_dir / f"{doc_id}--{content_hash}.json"
+        with self._lock:
+            current = self._documents.get(doc_id)
+            if current is None or current.stamp != stamp:
+                current = PDFDocument(doc_id, path, text_cache, stamp)
+                self._documents[doc_id] = current
+            return current
 
     def _content_hash(self, path: Path) -> str:
         stat = path.stat()
@@ -644,6 +738,9 @@ class PDFIndex:
             try:
                 if not self._failed_for_current_content(doc_id):
                     self.ensure_indexed(doc_id)
+                    # Also make sure its text is cached for exact search,
+                    # even if it was indexed by an earlier run.
+                    self._get_document(doc_id).pages
                     self._failed.pop(doc_id, None)
             except Exception as exc:  # keep indexing the other documents
                 logger.exception("Indexing %s failed", doc_id)
@@ -736,37 +833,75 @@ class PDFIndex:
         return self._get_document(doc_id).page_text(page_number)
 
     def keyword_search(
-        self, doc_id: str, phrase: str, max_results: int = 10, context_chars: int = 200
-    ) -> list[dict]:
-        """Find literal occurrences of a phrase across every page, ignoring
-        case and typographic punctuation differences (curly vs. straight
-        quotes, en/em dashes vs. hyphens). Complements semantic search:
-        catches exact proper nouns (named items, factions, NPCs) that a short
-        flavor-text mention can cause semantic search to rank low or miss
-        entirely.
+        self,
+        phrase: str,
+        doc_ids: list[str] | None = None,
+        max_results: int = 10,
+        context_chars: int = 200,
+    ) -> dict:
+        """Find literal occurrences of a phrase across every page of one,
+        several, or (doc_ids=None) all documents, ignoring case and
+        typographic punctuation differences (curly vs. straight quotes, en/em
+        dashes vs. hyphens). Complements semantic search: catches exact
+        proper nouns (named items, factions, NPCs) that a short flavor-text
+        mention can cause semantic search to rank low or miss entirely.
+
+        Results are interleaved across documents (each one's first match,
+        then each one's second, ...), and matches_per_document counts every
+        occurrence, so one book can't crowd out the rest. As with search(),
+        documents whose text isn't extracted yet are queued and listed under
+        still_indexing when searching several.
         """
-        document = self._get_document(doc_id)
+        if doc_ids is None:
+            doc_ids = self.list_documents()
+        doc_ids = list(dict.fromkeys(doc_ids))
+        documents = [self._get_document(doc_id) for doc_id in doc_ids]
         needle = _normalize_for_match(phrase)
-        hits = []
-        for page_number, page_text in enumerate(document.pages, start=1):
-            haystack = _normalize_for_match(page_text)
-            start = 0
-            while True:
-                idx = haystack.find(needle, start)
-                if idx == -1:
-                    break
-                snippet_start = max(idx - context_chars, 0)
-                snippet_end = min(idx + len(phrase) + context_chars, len(page_text))
-                hits.append(
-                    {
-                        "page": page_number,
-                        "snippet": page_text[snippet_start:snippet_end].strip(),
-                    }
-                )
-                if len(hits) >= max_results:
-                    return hits
-                start = idx + len(needle)
-        return hits
+        if not needle.strip():
+            raise ValueError("phrase must not be empty.")
+
+        if len(documents) == 1:
+            ready, pending = documents, []
+        else:
+            ready = [d for d in documents if d.has_text()]
+            pending = [d.doc_id for d in documents if not d.has_text()]
+            self.request_indexing(pending)
+
+        per_document: dict[str, list[dict]] = {}
+        counts: dict[str, int] = {}
+        for document in ready:
+            hits: list[dict] = []
+            for page_number, haystack in enumerate(document.normalized_pages, start=1):
+                page_text = document.pages[page_number - 1]
+                start = 0
+                while (idx := haystack.find(needle, start)) != -1:
+                    if len(hits) < max_results:
+                        snippet_start = max(idx - context_chars, 0)
+                        snippet_end = min(
+                            idx + len(phrase) + context_chars, len(page_text)
+                        )
+                        hits.append(
+                            {
+                                "document": document.doc_id,
+                                "page": page_number,
+                                "snippet": page_text[snippet_start:snippet_end].strip(),
+                            }
+                        )
+                    counts[document.doc_id] = counts.get(document.doc_id, 0) + 1
+                    start = idx + len(needle)
+            if hits:
+                per_document[document.doc_id] = hits
+
+        results: list[dict] = []
+        for rank in range(max_results):
+            for hits in per_document.values():
+                if rank < len(hits) and len(results) < max_results:
+                    results.append(hits[rank])
+
+        response: dict = {"results": results, "matches_per_document": counts}
+        if pending:
+            response["still_indexing"] = pending
+        return response
 
     def get_summary_text(self, doc_id: str, max_pages: int = 3) -> str:
         document = self._get_document(doc_id)

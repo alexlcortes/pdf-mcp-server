@@ -105,26 +105,38 @@ def _describe_note(note: VisualNote) -> str:
 
 @mcp.tool()
 def find_exact_text(
-    document: str, phrase: str, max_results: int = 10
-) -> list[dict]:
-    """Find every occurrence of an exact phrase in a PDF (e.g. a proper noun:
-    an item, faction, or character name). Matching ignores case and
-    typographic punctuation differences (curly vs. straight quotes, dashes),
-    so you don't need to guess the PDF's exact character variants.
+    phrase: str,
+    document: str | list[str] | None = None,
+    max_results: int = 10,
+) -> dict:
+    """Find every occurrence of an exact phrase (e.g. a proper noun: an
+    item, faction, or character name) in one PDF, several, or all of them.
+    Matching ignores case and typographic punctuation differences (curly vs.
+    straight quotes, dashes), so you don't need to guess the PDF's exact
+    character variants.
 
     Use this when search_pdf's semantic search doesn't turn up a specific
-    named term you're looking for, or when you need to confirm every place a
-    name appears rather than just the most semantically similar excerpts.
+    named term, when you need every place a name appears rather than the
+    most similar excerpts, or to find which books mention it at all.
 
     Args:
-        document: Document id as returned by list_pdfs.
         phrase: The exact text to search for.
+        document: A document id as returned by list_pdfs, a list of them, or
+            omit to search all PDFs.
         max_results: Maximum number of occurrences to return (default 10).
+
+    Returns {"results": [...]} with document, page, and a snippet around
+    each match, taking turns between documents so one book doesn't fill the
+    list, and matches_per_document with every document's total count (more
+    than the results shown, when there are many). When searching several
+    documents, any whose text isn't ready yet are listed under
+    still_indexing; search one by name to read it right away.
     """
+    doc_ids = [document] if isinstance(document, str) else document
     try:
-        return _index.keyword_search(document, phrase, max_results=max_results)
+        return _index.keyword_search(phrase, doc_ids, max_results=max_results)
     except ValueError as exc:
-        return [{"error": str(exc)}]
+        return {"error": str(exc)}
 
 
 @mcp.tool()
