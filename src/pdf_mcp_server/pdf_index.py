@@ -15,6 +15,8 @@ import pdfplumber
 from chromadb.utils import embedding_functions
 from pypdf import PdfReader
 
+from pdf_mcp_server import page_images
+
 # Smaller chunks keep a short lore blurb (e.g. a weapon's 1-2 sentence flavor
 # text) from sharing an embedding with unrelated surrounding stat blocks or
 # tables, at the cost of less surrounding context per chunk.
@@ -26,7 +28,16 @@ _BOUNDARY_SEARCH_WINDOW = 150
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
 # Bump whenever extraction or chunking changes, so existing indexes (keyed by
 # PDF content hash) are rebuilt instead of serving chunks from the old logic.
-INDEX_VERSION = "2"
+INDEX_VERSION = "3"
+
+# A page with fewer extractable words than this is treated as mostly visual
+# (a map, illustration, handout, or portrait): its text alone doesn't capture
+# its content, so tools point Claude at the page image instead.
+VISUAL_PAGE_MAX_WORDS = 80
+
+# Largest offset (points) at which a glyph drawn over an identical glyph is
+# treated as a duplicate copy rather than a separate letter.
+_DEDUPE_MAX_OFFSET = 1.0
 
 # Two-column detection: look for a vertical gutter in the middle band of the
 # page that at most a few words (full-width headings) cross. Single-column
@@ -133,11 +144,78 @@ def _region_text(
     return page.filter(inside).extract_text() or ""
 
 
+def _dedupe_chars(page: pdfplumber.page.Page) -> pdfplumber.page.Page:
+    """Drop glyphs drawn on top of an identical glyph. Some PDFs draw text
+    two or more times at the same spot to fake a bold or outlined look, which
+    otherwise repeats every letter ("PPRROOPPEERRTTYY" for "PROPERTY").
+
+    Copies count as duplicates only when offset by less than half the
+    glyph's width (and at most _DEDUPE_MAX_OFFSET), so genuinely repeated
+    letters like the "ll" in "Calling" survive even in tiny print, where
+    neighboring glyphs sit under a point apart. pdfplumber's dedupe_chars
+    uses a fixed tolerance that merges those, and is several times slower.
+    """
+    buckets: dict[tuple, list[tuple[float, float]]] = {}
+    duplicates: set[int] = set()
+    for char in page.chars:
+        x, top = char["x0"], char["top"]
+        tolerance = min(_DEDUPE_MAX_OFFSET, char["width"] / 2)
+        key = (char["text"], char["fontname"], round(char["size"], 2))
+        bx, by = int(x), int(top)
+        is_duplicate = any(
+            abs(x - other_x) < tolerance and abs(top - other_top) < tolerance
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for other_x, other_top in buckets.get((key, bx + dx, by + dy), ())
+        )
+        if is_duplicate:
+            duplicates.add(id(char))
+        else:
+            buckets.setdefault((key, bx, by), []).append((x, top))
+    if not duplicates:
+        return page
+    return page.filter(lambda obj: id(obj) not in duplicates)
+
+
+def _is_rotated_char(obj: dict) -> bool:
+    return obj.get("object_type") == "char" and not obj.get("upright", True)
+
+
+def _rotated_text(page: pdfplumber.page.Page) -> str:
+    """Text of characters rotated a quarter turn (e.g. spine text, map
+    labels running along a road), read in their own direction. pdfplumber
+    otherwise reads them in a fixed direction, which reverses text rotated
+    the other way (".tnE noclA" for "Alcon Ent.").
+    """
+    parts = []
+    # Counterclockwise-rotated text runs up the page; clockwise runs down.
+    for char_dir, line_dir, reads_up in (("btt", "ltr", True), ("ttb", "rtl", False)):
+        subset = page.filter(
+            lambda obj, up=reads_up: _is_rotated_char(obj)
+            and (obj["matrix"][1] > 0) == up
+        )
+        text = subset.extract_text(
+            line_dir_rotated=line_dir, char_dir_rotated=char_dir
+        )
+        if text and text.strip():
+            parts.append(text)
+    return "\n".join(parts)
+
+
 def _extract_page_text(page: pdfplumber.page.Page) -> str:
     """Extract a page's text in reading order. For two-column pages, reads
     the left column then the right column, with any full-width rows that
     cross the gutter (e.g. chapter headings) kept in their vertical position.
+    Rotated text is appended after the page's upright text.
     """
+    page = _dedupe_chars(page)
+    rotated = _rotated_text(page)
+    upright = _upright_text(page.filter(lambda obj: not _is_rotated_char(obj)))
+    return "\n".join(part for part in (upright, rotated) if part.strip())
+
+
+def _upright_text(page: pdfplumber.page.Page) -> str:
+    """Upright text in reading order, column by column on two-column pages."""
     words = page.extract_words()
     gutter = _find_gutter(words, page.width)
     if gutter is None:
@@ -209,6 +287,12 @@ class PDFDocument:
 
     def full_text(self) -> str:
         return "\n\n".join(self.pages)
+
+    def word_count(self, page_number: int) -> int:
+        return len(self.page_text(page_number).split())
+
+    def is_mostly_visual(self, page_number: int) -> bool:
+        return self.word_count(page_number) < VISUAL_PAGE_MAX_WORDS
 
     def page_text(self, page_number: int) -> str:
         if page_number < 1 or page_number > len(self.pages):
@@ -444,3 +528,35 @@ class PDFIndex:
 
     def page_count(self, doc_id: str) -> int:
         return len(self._get_document(doc_id).pages)
+
+    def is_mostly_visual(self, doc_id: str, page_number: int) -> bool:
+        return self._get_document(doc_id).is_mostly_visual(page_number)
+
+    def visual_pages(self, doc_id: str) -> list[dict]:
+        """Pages with little extractable text (maps, art, handouts), with
+        their word count and number of picture regions."""
+        document = self._get_document(doc_id)
+        numbers = [
+            n
+            for n in range(1, len(document.pages) + 1)
+            if document.is_mostly_visual(n)
+        ]
+        layouts = page_images.page_layouts(document.path, numbers)
+        return [
+            {
+                "page": n,
+                "words": document.word_count(n),
+                "pictures": len(layout.pictures),
+            }
+            for n, layout in zip(numbers, layouts)
+        ]
+
+    def page_layout(self, doc_id: str, page_number: int) -> page_images.PageLayout:
+        path = self._get_document(doc_id).path
+        return page_images.page_layouts(path, [page_number])[0]
+
+    def render_page(
+        self, doc_id: str, page_number: int, region: list[float] | None = None
+    ) -> page_images.RenderedImage:
+        path = self._get_document(doc_id).path
+        return page_images.render_region(path, page_number, region)

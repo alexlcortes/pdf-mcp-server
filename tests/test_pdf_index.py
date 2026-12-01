@@ -2,7 +2,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pdf_mcp_server.pdf_index import PDFIndex, _find_gutter
+import pdfplumber
+
+from pdf_builder import PageSpec, TextSpec, build_pdf
+from pdf_mcp_server.pdf_index import (
+    PDFDocument,
+    PDFIndex,
+    _extract_page_text,
+    _find_gutter,
+)
 
 
 def _word(x0: float, x1: float, top: float) -> dict:
@@ -43,6 +51,50 @@ class FindGutterTests(unittest.TestCase):
         words = [_word(50, 150, 100), _word(450, 550, 100)]
 
         self.assertIsNone(_find_gutter(words, self.PAGE_WIDTH))
+
+
+class ExtractPageTextTests(unittest.TestCase):
+    def extract(self, *texts: TextSpec) -> str:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = build_pdf(Path(temp_dir) / "page.pdf", [PageSpec(texts=list(texts))])
+            with pdfplumber.open(path) as pdf:
+                return _extract_page_text(pdf.pages[0])
+
+    def test_glyphs_drawn_twice_for_a_bold_effect_are_read_once(self) -> None:
+        text = self.extract(
+            TextSpec("PROPERTY DATABASE", x=72, y=700),
+            TextSpec("PROPERTY DATABASE", x=72.4, y=700.3),
+        )
+
+        self.assertEqual(text, "PROPERTY DATABASE")
+
+    def test_repeated_letters_in_tiny_print_are_kept(self) -> None:
+        # At 3.4pt, the two l's in "Calling" sit under a point apart.
+        text = self.extract(TextSpec("Calling Shadow Path", x=72, y=700, size=3.4))
+
+        self.assertEqual(text, "Calling Shadow Path")
+
+    def test_rotated_text_reads_in_its_own_direction(self) -> None:
+        text = self.extract(
+            TextSpec("Upright heading", x=72, y=700),
+            # Rotated a quarter turn counterclockwise: runs up the page.
+            TextSpec("Alcon Ent.", x=300, y=200, matrix=(0, 1, -1, 0)),
+            # Rotated a quarter turn clockwise: runs down the page.
+            TextSpec("Sector 5", x=500, y=600, matrix=(0, -1, 1, 0)),
+        )
+
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "Upright heading")
+        self.assertEqual(" ".join(lines[1:]), "Alcon Ent. Sector 5")
+
+
+class VisualPageTests(unittest.TestCase):
+    def test_pages_with_few_words_are_mostly_visual(self) -> None:
+        document = PDFDocument("doc", Path("doc.pdf"))
+        document._pages = ["MAP A\nSector 5", "word " * 200]
+
+        self.assertTrue(document.is_mostly_visual(1))
+        self.assertFalse(document.is_mostly_visual(2))
 
 
 class GetDocumentTests(unittest.TestCase):

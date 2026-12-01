@@ -22,6 +22,21 @@ Claude can't read large local files directly. This server exposes a small set of
 | `get_pdf_page(document, page_number)` | Raw extracted text of one page |
 | `get_pdf_summary(document, max_pages)` | Text of the first few pages, for a quick overview |
 | `get_pdf_page_count(document)` | Total page count |
+| `find_visual_pages(document)` | Pages that are mostly pictures (maps, art, portraits, handouts) — little extractable text, so view them as images |
+| `list_page_images(document, page_number)` | Picture regions on a page, with positions as page fractions |
+| `get_page_image(document, page_number, region)` | The page (or a region of it, to zoom in) as an image Claude can look at |
+| `get_image(document, page_number, image_index)` | One picture from `list_page_images`, cropped and zoomed |
+
+## Maps, artwork, and handouts
+
+Text search can't see pictures, so the server also lets Claude look at pages directly. It renders a page (or part of one) as a JPEG and returns it to Claude, which reads it with its own vision — no extra model or API key needed.
+
+- Pages with fewer than 80 words of extractable text are treated as *mostly visual*: `find_visual_pages` lists them, and `get_pdf_page` adds a note telling Claude to view the page instead of trusting the text.
+- Images are capped at 1568 px on the long edge (Claude downsamples anything larger), so small map labels may need a closer look: `get_page_image` takes a `region` (`[x0, y0, x1, y1]` as fractions of the page, top-left origin) and renders smaller regions at higher resolution, up to 600 dpi.
+- `list_page_images` merges picture pieces that touch (many PDFs slice one illustration into strips or tiles) and lists full-page pictures separately, since they're usually background textures.
+- Each image Claude views costs roughly 1–1.5k tokens of context.
+
+Try it in Claude Desktop with e.g. "Show me the floor plan on page 1 of Blade_Runner_RPG_Fiery_Angels_Maps_231128" or "Which pages of the map pack are maps? Describe the first one."
 
 ## Naming your PDFs
 
@@ -98,3 +113,6 @@ Fully quit and reopen Claude Desktop afterward — it only reads this file at la
 - Chunking is fixed-size (character-based), not section-aware — a chunk can span unrelated content (e.g. a short lore blurb next to an unrelated stat table).
 - Two-column pages are read column by column, but more complex layouts — three or more columns, a full-width section above two columns, rotated/sidebar elements (e.g. character sheet forms) — can still come out in a garbled reading order. This is a limitation of coordinate-based PDF text extraction, not specific to this tool.
 - Each search covers one document; there's no single search across all PDFs at once.
+- `list_page_images` reports picture *regions*, not what they show: decorative page borders and frames are listed alongside real illustrations. Claude has to look to tell them apart.
+- Letter-spaced display text (e.g. a heading set with wide tracking) is extracted with spaces between letters ("Y U K O N  H O T E L"), so exact-phrase search won't match it.
+- The "mostly visual" check is a word count, so a page with a large illustration *and* plenty of text isn't flagged; Claude can still view any page with `get_page_image`.
