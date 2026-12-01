@@ -140,6 +140,16 @@ def find_visual_pages(document: str) -> dict:
     maps, full-page art, character portraits, handouts. Their text can't be
     found with search_pdf or get_pdf_page, so view them with get_page_image.
 
+    When asked to catalogue a document's pictures (e.g. "catalog the
+    maps"), record a note for each with record_visual_note, and:
+    - Name the document(s) you'll work through before starting, if the
+      request didn't say.
+    - Call list_visual_notes first and skip pages that already have notes,
+      unless asked to redo them.
+    - Work through about 10 pages at a time, then report what you recorded
+      and ask whether to continue, so a long book doesn't run the
+      conversation out of context partway through.
+
     Args:
         document: Document id as returned by list_pdfs.
 
@@ -279,6 +289,10 @@ def record_visual_note(
 
     There is one note per page region: recording again for the same page
     and region replaces the earlier note, so use this to correct one too.
+
+    When cataloguing many pages, skip pages list_visual_notes shows are
+    already done, and work in batches of about 10 pages: after each batch,
+    report what you recorded and ask whether to continue.
 
     Args:
         document: Document id as returned by list_pdfs.
