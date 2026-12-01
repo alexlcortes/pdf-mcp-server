@@ -99,10 +99,29 @@ class VisualNotes:
     def __init__(self, notes_file: Path, collection: Any):
         self.notes_file = notes_file
         self._collection = collection
-        self._notes: dict[str, VisualNote] = self._load()
+        self._notes: dict[str, VisualNote] = {}
+        self._file_stamp: tuple[int, int] | None = None
         self._synced = False
+        self._refresh()
 
     # -- persistence -------------------------------------------------------
+
+    def _stamp(self) -> tuple[int, int] | None:
+        try:
+            stat = self.notes_file.stat()
+        except FileNotFoundError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def _refresh(self) -> None:
+        """Reload the notes if the file changed since this process last read
+        or wrote it (e.g. it was edited by hand), so a stale in-memory copy
+        never overwrites those changes."""
+        stamp = self._stamp()
+        if stamp != self._file_stamp:
+            self._notes = self._load()
+            self._file_stamp = stamp
+            self._synced = False
 
     def _load(self) -> dict[str, VisualNote]:
         if not self.notes_file.exists():
@@ -128,6 +147,7 @@ class VisualNotes:
         except BaseException:
             Path(temp_path).unlink(missing_ok=True)
             raise
+        self._file_stamp = self._stamp()
 
     # -- search index sync -------------------------------------------------
 
@@ -185,6 +205,7 @@ class VisualNotes:
     ) -> tuple[VisualNote, bool]:
         """Create or replace the note for this page region. Returns the note
         and whether it replaced an existing one."""
+        self._refresh()
         if kind not in NOTE_KINDS:
             raise ValueError(f"kind must be one of {', '.join(NOTE_KINDS)}.")
         if not title.strip() or not description.strip():
@@ -213,6 +234,7 @@ class VisualNotes:
         return note, existing is not None
 
     def delete(self, id_: str) -> VisualNote:
+        self._refresh()
         note = self._notes.pop(id_, None)
         if note is None:
             raise ValueError(f"No visual note with id '{id_}'.")
@@ -224,6 +246,7 @@ class VisualNotes:
     def list(
         self, document: str | None = None, page: int | None = None
     ) -> list[VisualNote]:
+        self._refresh()
         notes = [
             n
             for n in self._notes.values()
@@ -241,6 +264,7 @@ class VisualNotes:
     ) -> list[dict]:
         """Notes matching a query: exact matches of the query text (e.g. a
         name) first, then the most semantically similar notes."""
+        self._refresh()
         if kind is not None and kind not in NOTE_KINDS:
             raise ValueError(f"kind must be one of {', '.join(NOTE_KINDS)}.")
 

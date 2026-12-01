@@ -146,9 +146,13 @@ def find_visual_pages(document: str) -> dict:
       request didn't say.
     - Call list_visual_notes first and skip pages that already have notes,
       unless asked to redo them.
-    - Work through about 10 pages at a time, then report what you recorded
-      and ask whether to continue, so a long book doesn't run the
-      conversation out of context partway through.
+    - Only record notes for pictures you have viewed with get_page_image
+      or get_image; don't infer one page's picture from another's.
+    - Skip pages that repeat another, such as identical card backs or
+      blank backs; mention them in the related picture's note instead.
+    - For long jobs (more than about 20 pages), work through about 10
+      pages at a time, then report what you recorded and ask whether to
+      continue, so the conversation doesn't run out of context partway.
 
     Args:
         document: Document id as returned by list_pdfs.
@@ -285,14 +289,19 @@ def record_visual_note(
     """Save what you saw in a picture (a map, character art, a handout) so it
     can be found later with search_visual_notes without viewing it again.
     Record a note after looking at a picture with get_page_image or
-    get_image, describing only what is actually visible.
+    get_image, describing only what is actually visible. Never record a
+    note for a picture you haven't viewed in this conversation, e.g. by
+    assuming it matches similar pages.
 
     There is one note per page region: recording again for the same page
     and region replaces the earlier note, so use this to correct one too.
 
     When cataloguing many pages, skip pages list_visual_notes shows are
-    already done, and work in batches of about 10 pages: after each batch,
-    report what you recorded and ask whether to continue.
+    already done, and pages that repeat another (identical card backs,
+    blank backs); mention those in the related picture's note instead. For
+    long jobs (more than about 20 pages), work in batches of about 10
+    pages: after each batch, report what you recorded and ask whether to
+    continue.
 
     Args:
         document: Document id as returned by list_pdfs.
@@ -424,7 +433,9 @@ How to work:
    get_pdf_page for the page's caption or nearby text, to get names right.
 4. Record one note per distinct picture with record_visual_note, passing
    the region you looked at (omit it for a whole-page picture). Skip
-   decorative borders, backgrounds, and ornaments.
+   decorative borders, backgrounds, and ornaments, and pages that repeat
+   another (identical card backs, blank backs). Only record what you have
+   viewed yourself.
 5. Work in batches of about 10 pages. After each batch, report what you
    recorded in a line per note and ask whether to continue.
 

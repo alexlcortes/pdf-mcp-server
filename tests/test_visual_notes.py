@@ -198,5 +198,31 @@ class SyncTests(VisualNotesTestCase):
         self.assertEqual(collection.upserted, [])
 
 
+class FileChangeTests(VisualNotesTestCase):
+    def test_hand_edits_are_picked_up_and_not_overwritten(self) -> None:
+        kept, _ = self.record_map()
+        removed, _ = self.record_map(page=2, title="Card back")
+        self.notes.search("hotel")  # syncs the search index
+        # Edit the file by hand, as another process or the user might.
+        data = json.loads(self.notes_file.read_text())
+        data["notes"] = [n for n in data["notes"] if n["id"] != removed.id]
+        self.notes_file.write_text(json.dumps(data))
+
+        self.record_map(page=3, title="New map")
+
+        ids = [n["id"] for n in json.loads(self.notes_file.read_text())["notes"]]
+        self.assertIn(kept.id, ids)
+        self.assertNotIn(removed.id, ids)
+        self.notes.search("hotel")
+        self.assertNotIn(removed.id, self.collection.items)
+
+    def test_deleting_the_file_clears_the_notes(self) -> None:
+        self.record_map()
+
+        self.notes_file.unlink()
+
+        self.assertEqual(self.notes.list(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
