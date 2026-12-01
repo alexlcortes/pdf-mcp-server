@@ -151,6 +151,16 @@ class SearchTests(VisualNotesTestCase):
         self.assertEqual(results[0]["id"], mugshot.id)
         self.assertEqual(results[0]["match"], "exact")
 
+    def test_tags_match_exactly(self) -> None:
+        tagged, _ = self.record_map(tags=["floor plan", "battle map"])
+        self.record_map(page=2, title="Sector map", tags=["regional map"])
+
+        results = self.notes.search("battle map")
+
+        self.assertEqual(results[0]["id"], tagged.id)
+        self.assertEqual(results[0]["match"], "exact")
+        self.assertEqual([r.get("match") for r in results].count("exact"), 1)
+
     def test_falls_back_to_semantic_search(self) -> None:
         note, _ = self.record_map()
 

@@ -81,7 +81,15 @@ class VisualNote:
 
     def literal_text(self) -> str:
         return _normalize(
-            " ".join([self.title, self.description, self.transcription, *self.entities])
+            " ".join(
+                [
+                    self.title,
+                    self.description,
+                    self.transcription,
+                    *self.entities,
+                    *self.tags,
+                ]
+            )
         )
 
 
