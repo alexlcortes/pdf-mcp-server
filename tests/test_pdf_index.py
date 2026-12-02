@@ -9,8 +9,10 @@ from pdf_builder import PageSpec, TextSpec, build_pdf
 from pdf_mcp_server.pdf_index import (
     PDFDocument,
     PDFIndex,
+    _clean_extracted_text,
     _extract_page_text,
     _find_gutter,
+    _remove_repeated_lines,
     _text_cache_files,
 )
 
@@ -61,6 +63,50 @@ class ExtractPageTextTests(unittest.TestCase):
             path = build_pdf(Path(temp_dir) / "page.pdf", [PageSpec(texts=list(texts))])
             with pdfplumber.open(path) as pdf:
                 return _extract_page_text(pdf.pages[0])
+
+    def test_space_drawn_over_the_next_letter_is_not_a_word_break(self) -> None:
+        # Helvetica 12pt "Player-" ends at x=110. Layout software left a
+        # space there, drawn under the "h" of "heroes".
+        text = self.extract(
+            TextSpec("Player-", x=72, y=700),
+            TextSpec(" ", x=110, y=700),
+            TextSpec("heroes", x=110, y=700),
+        )
+
+        self.assertEqual(text, "Player-heroes")
+
+    def test_text_beyond_the_page_edge_is_ignored(self) -> None:
+        # The facing page's text in a spread, drawn past this page's edge.
+        text = self.extract(
+            TextSpec("This page", x=72, y=700),
+            TextSpec("Facing page", x=640, y=700),
+        )
+
+        self.assertEqual(text, "This page")
+
+    def test_real_spaces_are_kept(self) -> None:
+        self.assertEqual(
+            self.extract(TextSpec("Player- heroes and Look- outs", x=72, y=700)),
+            "Player- heroes and Look- outs",
+        )
+
+    def test_two_columns_around_a_full_width_table(self) -> None:
+        texts = []
+        for row in range(30):  # two columns of prose
+            y = 740 - row * 12
+            texts.append(TextSpec(f"left column line {row} text", x=50, y=y))
+            texts.append(TextSpec(f"right column line {row} text", x=330, y=y))
+        for row in range(7):  # a full-width table below them
+            y = 360 - row * 12
+            texts.append(
+                TextSpec(f"Table row {row} with cells spanning the whole page width", x=50, y=y, size=11)
+            )
+
+        lines = self.extract(*texts).splitlines()
+
+        self.assertEqual(lines[29], "left column line 29 text")
+        self.assertEqual(lines[30], "right column line 0 text")
+        self.assertTrue(lines[60].startswith("Table row 0"))
 
     def test_glyphs_drawn_twice_for_a_bold_effect_are_read_once(self) -> None:
         text = self.extract(
@@ -470,3 +516,56 @@ class ExactSearchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class CleanTextTests(unittest.TestCase):
+    def test_soft_hyphens(self) -> None:
+        self.assertEqual(
+            _clean_extracted_text("must con\u00ad\nsider the Look\u00adout"),
+            "must consider the Lookout",
+        )
+
+
+class RemoveRepeatedLinesTests(unittest.TestCase):
+    WATERMARK = "A. Buyer (Order #12345678)"
+
+    def pages(self, count: int, body: str = "Rules text {n}.") -> list[str]:
+        return [body.format(n=n) for n in range(count)]
+
+    def test_removes_running_lines_at_page_edges(self) -> None:
+        pages = [
+            f"CHAPTER ONE • CHAPTER TWO\nRules text {n}.\nMore rules." for n in range(10)
+        ]
+
+        cleaned = _remove_repeated_lines(pages)
+
+        self.assertEqual(cleaned[3], "Rules text 3.\nMore rules.")
+
+    def test_removes_lines_on_nearly_every_page_wherever_they_are(self) -> None:
+        # A running title that column ordering put mid-page.
+        body = "Intro.\nLeft 1.\nLeft 2.\nLeft 3.\n{title}\nRight 1.\nRight 2.\nRight 3."
+        pages = [body.format(title="THE ONE RING ROLEPLAYING") for _ in range(9)]
+        pages.append(body.format(title="Other text here"))
+
+        cleaned = _remove_repeated_lines(pages)
+
+        self.assertNotIn("THE ONE RING ROLEPLAYING", cleaned[0])
+        self.assertIn("Other text here", cleaned[9])
+
+    def test_removes_purchase_watermarks_even_on_few_pages(self) -> None:
+        pages = [f"Map {n}\n{self.WATERMARK}" for n in range(3)] + ["", ""]
+
+        self.assertEqual(_remove_repeated_lines(pages), ["Map 0", "Map 1", "Map 2", "", ""])
+
+    def test_keeps_recurring_content_mid_page(self) -> None:
+        # A stat block heading on half the pages, never at an edge.
+        stat_block = "Monster\nSize\nAC 12\nMOD SAVE MOD SAVE MOD SAVE\nSTR 10\nDEX 12\nCON 8\nActions."
+        pages = [stat_block if n % 2 else "Prose.\nMore prose." for n in range(20)]
+
+        self.assertEqual(_remove_repeated_lines(pages), pages)
+
+    def test_keeps_short_lines_and_small_documents(self) -> None:
+        short = [f"Name\nRules {n}." for n in range(10)]
+        small = [f"page ¶ incorrect correct\nFix {n}." for n in range(6)]
+
+        self.assertEqual(_remove_repeated_lines(short), short)
+        self.assertEqual(_remove_repeated_lines(small), small)

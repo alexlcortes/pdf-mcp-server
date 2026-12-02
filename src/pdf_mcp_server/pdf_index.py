@@ -38,7 +38,7 @@ EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
 VECTOR_STORE_FILE = "vectors.sqlite3"
 # Bump whenever extraction or chunking changes, so existing indexes (keyed by
 # PDF content hash) are rebuilt instead of serving chunks from the old logic.
-INDEX_VERSION = "4"
+INDEX_VERSION = "5"
 
 # A page with fewer extractable words than this is treated as mostly visual
 # (a map, illustration, handout, or portrait): its text alone doesn't capture
@@ -60,14 +60,21 @@ _TRACKING_MIN_GAPS = 3
 _TRACKING_CONSISTENT_FRACTION = 0.75
 # Chars whose bottom edges are within this many points share a line.
 _LINE_BOTTOM_TOLERANCE = 1.5
+# A space overlapping the following letter by more than this fraction of its
+# own width is a layout artifact, not a word break (see _drop_phantom_spaces).
+_PHANTOM_SPACE_OVERLAP = 0.5
 
 # Two-column detection: look for a vertical gutter in the middle band of the
-# page that at most a few words (full-width headings) cross. Single-column
-# prose crosses the middle on nearly every line, and full-width tables cross
-# it on most rows, so neither produces a qualifying gutter.
+# page that only a minority of its text rows cross: full-width headings,
+# tables, or boxes, which are then read as full-width rows in place.
+# Single-column prose crosses the middle on nearly every row, so it doesn't
+# produce a qualifying gutter.
 _GUTTER_SEARCH_RANGE = (0.35, 0.65)  # fraction of page width
 _GUTTER_MIN_WIDTH = 6  # points
 _GUTTER_MAX_CROSSING_WORDS = 2
+# Rows crossing the gutter, as a fraction of the page's rows, above which
+# the page is read as a single column (when more than the absolute minimum).
+_GUTTER_MAX_CROSSING_ROW_FRACTION = 0.25
 _MIN_WORDS_FOR_COLUMNS = 40
 _MIN_COLUMN_WORD_FRACTION = 0.15
 
@@ -79,6 +86,11 @@ _CID_PLACEHOLDER_RE = re.compile(r"\(cid:\d+\)\s*")
 
 def _clean_extracted_text(text: str) -> str:
     text = _CID_PLACEHOLDER_RE.sub("", text)
+    # Soft hyphens mark where a word may break. At a line end the word
+    # continues on the next line ("con\u00ad\nsider"); elsewhere they're
+    # invisible.
+    text = re.sub("\u00ad[ \t]*\n[ \t]*", "", text)
+    text = text.replace("\u00ad", "")
     text = re.sub(r"[ \t]+\n", "\n", text)  # trailing spaces before newlines
     text = re.sub(r"(?m)^[ \t]+", "", text)  # leading spaces
     text = re.sub(r"\n{3,}", "\n\n", text)  # collapse excess blank lines
@@ -100,6 +112,53 @@ _NORMALIZE_FOR_MATCH = str.maketrans(
         "\u2014": "-",
     }
 )
+
+
+# Page furniture: a purchase watermark, a navigation bar, a running title.
+# A line counts as furniture when it recurs on at least _FURNITURE_MIN_FRACTION
+# of the pages that have text, and either sits at a page's top or bottom edge
+# in most of them, or recurs on nearly every page (a watermark can land
+# mid-text once columns are put in reading order). Content that recurs, such
+# as a stat block's column headings or a "[Revised Rule]" label, sits
+# mid-page and is kept. Short lines are always kept.
+_FURNITURE_MIN_FRACTION = 0.4
+_FURNITURE_ANYWHERE_FRACTION = 0.8
+_FURNITURE_MIN_PAGES = 8
+_FURNITURE_EDGE_LINES = 3
+_FURNITURE_MIN_CHARS = 12
+# A store's purchase watermark ("<buyer's name> (Order #12345678)"): personal
+# data, so it's removed wherever it appears, however few pages carry it.
+_PURCHASE_WATERMARK_RE = re.compile(r"\(Order #\d+\)\s*$")
+
+
+def _remove_repeated_lines(pages: list[str]) -> list[str]:
+    """Drop page furniture (see above) from every page of a document."""
+    pages_with_text = sum(1 for page in pages if page.strip())
+    counts: dict[str, int] = {}
+    at_edge: dict[str, int] = {}
+    for page in pages:
+        lines = [line.strip() for line in page.splitlines() if line.strip()]
+        edge = set(lines[:_FURNITURE_EDGE_LINES] + lines[-_FURNITURE_EDGE_LINES:])
+        for line in set(lines):
+            if len(line) >= _FURNITURE_MIN_CHARS:
+                counts[line] = counts.get(line, 0) + 1
+                if line in edge:
+                    at_edge[line] = at_edge.get(line, 0) + 1
+    furniture = {
+        line
+        for line, n in counts.items()
+        if n >= max(_FURNITURE_MIN_PAGES, _FURNITURE_MIN_FRACTION * pages_with_text)
+        and (
+            at_edge.get(line, 0) * 2 > n
+            or n >= _FURNITURE_ANYWHERE_FRACTION * pages_with_text
+        )
+    }
+
+    def keep(line: str) -> bool:
+        stripped = line.strip()
+        return stripped not in furniture and not _PURCHASE_WATERMARK_RE.search(stripped)
+
+    return ["\n".join(filter(keep, page.splitlines())) for page in pages]
 
 
 def _normalize_for_match(text: str) -> str:
@@ -154,9 +213,45 @@ def _remove_letter_spacing(chars: list[dict]) -> list[dict]:
     return [shifted.get(id(char), char) for char in chars]
 
 
+def _drop_phantom_spaces(chars: list[dict]) -> list[dict]:
+    """Drop space characters drawn on top of the next letter. Some layout
+    software leaves one wherever it hyphenated a word ("Player-heroes",
+    "Look-outs"), and pdfplumber breaks words at every space, giving
+    "Player- heroes" and "Look-o uts". A real space ends where the next
+    letter starts; these overlap it by most of their width.
+    """
+    drop: set[int] = set()
+    lines: list[list[dict]] = []
+    for char in sorted(chars, key=lambda c: c["bottom"]):
+        if lines and char["bottom"] - lines[-1][0]["bottom"] <= _LINE_BOTTOM_TOLERANCE:
+            lines[-1].append(char)
+        else:
+            lines.append([char])
+    for line in lines:
+        visible = sorted(
+            (c for c in line if c["text"].strip()), key=lambda c: c["x0"]
+        )
+        for space in line:
+            if space["text"] != " " or space["width"] <= 0:
+                continue
+            # The first visible letter starting at or after the space's start.
+            following = next(
+                (c for c in visible if c["x0"] >= space["x0"] - 0.5), None
+            )
+            if following is None:
+                continue
+            overlap = space["x1"] - following["x0"]
+            if overlap > space["width"] * _PHANTOM_SPACE_OVERLAP:
+                drop.add(id(space))
+    if not drop:
+        return chars
+    return [c for c in chars if id(c) not in drop]
+
+
 def _chars_text(chars: list[dict]) -> str:
     """Text of upright chars, like pdfplumber's extract_text, but reading
-    letter-spaced lines as words."""
+    letter-spaced lines as words and ignoring phantom spaces."""
+    chars = _drop_phantom_spaces(chars)
     return pdfplumber.utils.extract_text(_remove_letter_spacing(chars)) or ""
 
 
@@ -181,13 +276,18 @@ def _find_gutter(words: list[dict], page_width: float) -> tuple[float, float] | 
         running += d
         coverage.append(running)
 
-    # Widest run of low-coverage x positions within the middle band.
+    # Widest run of low-coverage x positions within the middle band. A word
+    # crossing an x position is (nearly always) one row crossing it.
+    rows = len({round(word["top"]) for word in words})
+    max_crossing = max(
+        _GUTTER_MAX_CROSSING_WORDS, int(rows * _GUTTER_MAX_CROSSING_ROW_FRACTION)
+    )
     lo = int(page_width * _GUTTER_SEARCH_RANGE[0])
     hi = int(page_width * _GUTTER_SEARCH_RANGE[1])
     best: tuple[int, int] | None = None
     run_start = None
     for x in range(lo, hi + 1):
-        if x <= hi - 1 and coverage[x] <= _GUTTER_MAX_CROSSING_WORDS:
+        if x <= hi - 1 and coverage[x] <= max_crossing:
             if run_start is None:
                 run_start = x
         elif run_start is not None:
@@ -279,13 +379,30 @@ def _rotated_text(page: pdfplumber.page.Page) -> str:
     return "\n".join(parts)
 
 
+def _on_page(page: pdfplumber.page.Page) -> pdfplumber.page.Page:
+    """The page without text drawn beyond its edges. A two-page spread
+    often carries each page's text on both pages, off the edge of the one
+    it doesn't belong to; it isn't visible there, and would read as a
+    duplicate of the facing page."""
+    x0, top, x1, bottom = page.bbox
+
+    def inside(obj: dict) -> bool:
+        if obj.get("object_type") != "char":
+            return True
+        cx = (obj["x0"] + obj["x1"]) / 2
+        cy = (obj["top"] + obj["bottom"]) / 2
+        return x0 <= cx <= x1 and top <= cy <= bottom
+
+    return page.filter(inside)
+
+
 def _extract_page_text(page: pdfplumber.page.Page) -> str:
     """Extract a page's text in reading order. For two-column pages, reads
     the left column then the right column, with any full-width rows that
     cross the gutter (e.g. chapter headings) kept in their vertical position.
     Rotated text is appended after the page's upright text.
     """
-    page = _dedupe_chars(page)
+    page = _dedupe_chars(_on_page(page))
     rotated = _rotated_text(page)
     upright = _upright_text(page.filter(lambda obj: not _is_rotated_char(obj)))
     return "\n".join(part for part in (upright, rotated) if part.strip())
@@ -437,7 +554,7 @@ class PDFDocument:
             reader = PdfReader(self.path)
             pages = [page.extract_text() or "" for page in reader.pages]
 
-        return [_clean_extracted_text(text) for text in pages]
+        return _remove_repeated_lines([_clean_extracted_text(text) for text in pages])
 
     def full_text(self) -> str:
         return "\n\n".join(self.pages)
