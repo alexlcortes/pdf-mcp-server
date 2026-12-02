@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from pdf_builder import PageSpec, build_pdf
+from pdf_mcp_server.games import GameDocument, GameLibrary
 from pdf_mcp_server.page_images import PageLayout, PictureRegion, RenderedImage
 from pdf_mcp_server.visual_notes import VisualNotes
 from test_visual_notes import FakeCollection
@@ -46,12 +48,29 @@ def empty_notes() -> VisualNotes:
     return VisualNotes(Path(temp_dir) / "visual_notes.json", FakeCollection())
 
 
+def empty_library() -> GameLibrary:
+    return GameLibrary(Path(tempfile.mkdtemp(dir=_NOTES_ROOT.name)) / "games.json")
+
+
 def call_tool(
-    index: mock.Mock, name: str, args: dict, notes: VisualNotes | None = None
+    index: mock.Mock,
+    name: str,
+    args: dict,
+    notes: VisualNotes | None = None,
+    library: GameLibrary | None = None,
+    printed: dict[str, list[str | None]] | None = None,
 ) -> list:
+    """Call a tool with the index, notes, and game library replaced.
+    printed gives each document's printed page numbers (default: none
+    known)."""
+    printed = printed or {}
     with (
         mock.patch.object(server, "_index", index),
         mock.patch.object(server, "_notes", notes or empty_notes()),
+        mock.patch.object(server, "_library", library or empty_library()),
+        mock.patch.object(
+            server, "_printed_numbers", lambda doc: printed.get(doc, [])
+        ),
     ):
         result = asyncio.run(server.mcp.call_tool(name, args))
     # Tools with structured output return (content, structured); others
@@ -368,6 +387,309 @@ class CatalogPromptTests(unittest.TestCase):
 
                 self.assertIn("Work through pages 3-7.", text)
                 self.assertNotIn("find_visual_pages", text)
+
+
+
+def result(content: list) -> dict:
+    return json.loads(content[0].text)
+
+
+def tor_library() -> GameLibrary:
+    library = empty_library()
+    library.register_game(
+        "tor",
+        "The One Ring",
+        [GameDocument("TOR Core", "core"), GameDocument("Moria", "adventure")],
+    )
+    return library
+
+
+class GameSearchTests(unittest.TestCase):
+    def test_search_by_game_adds_printed_pages(self) -> None:
+        index = mock.Mock()
+        index.list_documents.return_value = ["BREAK", "Moria", "TOR Core"]
+        index.search.return_value = {
+            "results": [
+                {"document": "TOR Core", "page_start": 2, "page_end": 3, "text": "x"},
+                {"document": "Moria", "page_start": 1, "page_end": 1, "text": "y"},
+            ]
+        }
+
+        content = call_tool(
+            index,
+            "search_pdf",
+            {"query": "journey", "game": "tor"},
+            library=tor_library(),
+            printed={"TOR Core": [None, "1", "2"]},
+        )
+
+        index.search.assert_called_once_with(
+            "journey", ["TOR Core", "Moria"], max_results=8
+        )
+        hits = result(content)["results"]
+        self.assertEqual((hits[0]["printed_start"], hits[0]["printed_end"]), ("1", "2"))
+        self.assertEqual((hits[1]["printed_start"], hits[1]["printed_end"]), (None, None))
+
+    def test_exact_search_by_game_adds_printed_page(self) -> None:
+        index = mock.Mock()
+        index.list_documents.return_value = ["Moria", "TOR Core"]
+        index.keyword_search.return_value = {
+            "results": [{"document": "TOR Core", "page": 3, "snippet": "Guide"}],
+            "matches_per_document": {"TOR Core": 1},
+        }
+
+        content = call_tool(
+            index,
+            "find_exact_text",
+            {"phrase": "Guide", "game": "tor"},
+            library=tor_library(),
+            printed={"TOR Core": [None, "1", "2"]},
+        )
+
+        self.assertEqual(result(content)["results"][0]["printed_page"], "2")
+
+    def test_game_errors(self) -> None:
+        index = mock.Mock()
+        index.list_documents.return_value = ["TOR Core"]  # Moria renamed
+        for args, message in (
+            ({"game": "tor", "document": "TOR Core"}, "not both"),
+            ({"game": "break"}, "Unknown game"),
+            ({"game": "tor"}, "Moria"),
+        ):
+            with self.subTest(args=args):
+                content = call_tool(
+                    index, "search_pdf", {"query": "q", **args}, library=tor_library()
+                )
+                self.assertIn(message, result(content)["error"])
+        index.search.assert_not_called()
+
+
+class GetPdfPagePrintedNumberTests(unittest.TestCase):
+    def test_gives_the_printed_page_number(self) -> None:
+        index = mock.Mock()
+        index.get_page.return_value = "Journey rules."
+        index.is_mostly_visual.return_value = False
+
+        content = call_tool(
+            index,
+            "get_pdf_page",
+            {"document": "TOR Core", "page_number": 2},
+            printed={"TOR Core": [None, "108"]},
+        )
+
+        self.assertEqual(
+            content[0].text, "Journey rules.\n\n[Printed page number: 108]"
+        )
+
+
+class GetPageRangeTests(unittest.TestCase):
+    def index(self, pages: list[str]) -> mock.Mock:
+        index = mock.Mock()
+
+        def get_page(document, page):
+            if not 1 <= page <= len(pages):
+                raise ValueError(f"Page {page} out of range")
+            return pages[page - 1]
+
+        index.get_page.side_effect = get_page
+        index.is_mostly_visual.side_effect = lambda doc, page: pages[page - 1] == "MAP"
+        return index
+
+    def test_returns_pages_with_printed_numbers_and_hints(self) -> None:
+        index = self.index(["cover", "rules one", "MAP", "rules two"])
+
+        content = call_tool(
+            index,
+            "get_page_range",
+            {"document": "TOR Core", "first_page": 2, "last_page": 4},
+            printed={"TOR Core": [None, "1", "2", "3"]},
+        )
+
+        pages = result(content)["pages"]
+        self.assertEqual([p["page"] for p in pages], [2, 3, 4])
+        self.assertEqual([p["printed_page"] for p in pages], ["1", "2", "3"])
+        self.assertEqual(pages[0]["text"], "rules one")
+        self.assertIn("get_page_image", pages[1]["text"])
+        self.assertNotIn("next_page", result(content))
+
+    def test_stops_at_the_character_budget(self) -> None:
+        big = "x" * (server.MAX_RANGE_CHARS // 2 + 1)
+        index = self.index([big, big, big])
+
+        content = call_tool(
+            index,
+            "get_page_range",
+            {"document": "D", "first_page": 1, "last_page": 3},
+        )
+
+        self.assertEqual(len(result(content)["pages"]), 1)
+        self.assertEqual(result(content)["next_page"], 2)
+
+    def test_rejects_bad_ranges(self) -> None:
+        index = self.index(["a"] * 30)
+        for first, last, message in (
+            (3, 2, "must not be before"),
+            (1, 21, "At most 20"),
+            (25, 31, "out of range"),
+        ):
+            with self.subTest(first=first, last=last):
+                content = call_tool(
+                    index,
+                    "get_page_range",
+                    {"document": "D", "first_page": first, "last_page": last},
+                )
+                self.assertIn(message, result(content)["error"])
+
+
+class OutlineToolTests(unittest.TestCase):
+    def test_returns_entries_with_printed_pages(self) -> None:
+        from test_outline import book_with_outline
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            index = mock.Mock()
+            index.document_path.return_value = book_with_outline(Path(temp_dir))
+            printed = {"Book": [str(n) for n in range(1, 21)]}
+
+            top = result(
+                call_tool(index, "get_outline", {"document": "Book", "max_depth": 1}, printed=printed)
+            )
+            section = result(
+                call_tool(
+                    index,
+                    "get_outline",
+                    {"document": "Book", "section": "journey roles"},
+                    printed=printed,
+                )
+            )
+            missing = result(
+                call_tool(index, "get_outline", {"document": "Book", "section": "Combat"})
+            )
+
+        self.assertEqual([e["title"] for e in top["entries"]], ["Chapter 1: Rules", "Chapter 2: World", "Index"])
+        self.assertEqual(
+            section["entries"],
+            [
+                {
+                    "level": 3,
+                    "title": "B.1 Journey Roles",
+                    "start_page": 6,
+                    "end_page": 9,
+                    "printed_start": "6",
+                    "printed_end": "9",
+                }
+            ],
+        )
+        self.assertIn("Combat", missing["error"])
+
+    def test_explains_missing_bookmarks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            index = mock.Mock()
+            index.document_path.return_value = build_pdf(
+                Path(temp_dir) / "plain.pdf", [PageSpec()]
+            )
+            content = call_tool(index, "get_outline", {"document": "Plain"})
+
+        self.assertEqual(result(content)["entries"], [])
+        self.assertIn("no bookmarks", result(content)["note"])
+
+
+class RegisterGameToolTests(unittest.TestCase):
+    def test_registers_and_lists_a_game(self) -> None:
+        index = mock.Mock()
+        index.list_documents.return_value = ["Moria", "TOR Core"]
+        library = empty_library()
+
+        created = result(
+            call_tool(
+                index,
+                "register_game",
+                {
+                    "game": "tor",
+                    "title": "The One Ring",
+                    "documents": [
+                        {"document": "TOR Core"},
+                        {"document": "Moria", "role": "adventure"},
+                    ],
+                },
+                library=library,
+            )
+        )
+        listed = result(call_tool(index, "list_games", {}, library=library))
+
+        self.assertEqual(created["status"], "created")
+        self.assertEqual(
+            listed["games"][0]["documents"],
+            [
+                {"document": "TOR Core", "role": "core", "available": True},
+                {"document": "Moria", "role": "adventure", "available": True},
+            ],
+        )
+
+    def test_rejects_unknown_documents(self) -> None:
+        index = mock.Mock()
+        index.list_documents.return_value = ["TOR Core"]
+
+        content = call_tool(
+            index,
+            "register_game",
+            {"game": "tor", "title": "TOR", "documents": [{"document": "TOR"}]},
+        )
+
+        self.assertIn("Unknown document(s): TOR", result(content)["error"])
+
+
+class PageNumberToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        # 12 blank pages; the text below has printed numbers from PDF page 3.
+        self.path = build_pdf(
+            Path(temp_dir.name) / "book.pdf", [PageSpec() for _ in range(12)]
+        )
+        self.index = mock.Mock()
+        self.index.document_path.return_value = self.path
+        self.index.get_pages.return_value = ["cover", "credits"] + [
+            f"rules\nmore\n{n - 2}" for n in range(3, 13)
+        ]
+        self.library = empty_library()
+
+    def call(self, name: str, args: dict) -> dict:
+        # Calls the tool function directly, so the real printed number
+        # lookup reads the test PDF and the test library.
+        with (
+            mock.patch.object(server, "_library", self.library),
+            mock.patch.object(server, "_index", self.index),
+        ):
+            return getattr(server, name)(**args)
+
+    def test_check_proposes_and_set_applies(self) -> None:
+        check = self.call("check_page_numbers", {"document": "Book"})
+
+        self.assertEqual(check["source"], "none")
+        self.assertEqual(
+            check["proposed_ranges"],
+            [{"first_pdf_page": 3, "last_pdf_page": 12, "first_printed_page": 1, "evidence": 10}],
+        )
+        self.assertEqual(check["disagreement_count"], 10)
+
+        ranges = [
+            server.PageRangeArg(first_pdf_page=1, last_pdf_page=2, first_printed_page=None),
+            server.PageRangeArg(first_pdf_page=3, last_pdf_page=12, first_printed_page=1),
+        ]
+        applied = self.call("set_page_numbers", {"document": "Book", "ranges": ranges})
+        recheck = self.call("check_page_numbers", {"document": "Book"})
+
+        self.assertIn({"pdf_page": 12, "printed_page": "10"}, applied["check"])
+        self.assertEqual(recheck["source"], "corrections")
+        self.assertEqual(recheck["disagreement_count"], 0)
+
+    def test_set_rejects_out_of_range_pages(self) -> None:
+        bad = [server.PageRangeArg(first_pdf_page=3, last_pdf_page=13, first_printed_page=1)]
+
+        response = self.call("set_page_numbers", {"document": "Book", "ranges": bad})
+
+        self.assertIn("within pages 1-12", response["error"])
+        self.assertEqual(self.library.page_numbers("Book"), [])
 
 
 if __name__ == "__main__":

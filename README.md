@@ -21,9 +21,13 @@ Indexing every book takes a while the first time (about 7 minutes for ~20 rulebo
 | Tool | Purpose |
 |---|---|
 | `list_pdfs` | List available documents (filenames without `.pdf`) |
-| `search_pdf(query, document, max_results)` | Semantic search over one book, a list of books, or (no `document`) all of them, ranked together; returns document, text, page range, and relevance score |
-| `find_exact_text(phrase, document, max_results)` | Literal, case-insensitive phrase search over one book, a list, or (no `document`) all of them — catches exact proper nouns (item/faction/NPC names) semantic search can miss, with a count of matches per book |
-| `get_pdf_page(document, page_number)` | Raw extracted text of one page |
+| `search_pdf(query, document, max_results, game)` | Semantic search over one book, a list of books, a game's books, or (no `document`) all of them, ranked together; returns document, text, PDF and printed page range, and relevance score |
+| `find_exact_text(phrase, document, max_results, game)` | Literal, case-insensitive phrase search over one book, a list, a game's books, or (no `document`) all of them — catches exact proper nouns (item/faction/NPC names) semantic search can miss, with a count of matches per book |
+| `get_pdf_page(document, page_number)` | Raw extracted text of one page, with its printed page number |
+| `get_page_range(document, first_page, last_page)` | Up to 20 consecutive pages in one call, each with its printed page number |
+| `get_outline(document, max_depth, section)` | The book's bookmarks: chapter and section titles with the pages each covers |
+| `list_games` / `register_game(game, title, documents)` | The games in the library and which PDFs make up each (see [Games and page numbers](#games-and-page-numbers)) |
+| `check_page_numbers(document)` / `set_page_numbers(document, ranges)` | Compare a book's printed page numbers with the numbers on its pages, and record corrections |
 | `get_pdf_summary(document, max_pages)` | Text of the first few pages, for a quick overview |
 | `get_pdf_page_count(document)` | Total page count |
 | `find_visual_pages(document)` | Pages that are mostly pictures (maps, art, portraits, handouts) — little extractable text, so view them as images |
@@ -35,6 +39,20 @@ Indexing every book takes a while the first time (about 7 minutes for ~20 rulebo
 | `search_visual_notes(query, document, kind, max_results)` | Search saved notes, across every document by default — exact name matches first, then by meaning |
 | `list_visual_notes(document, page_number)` | List saved notes, e.g. to see which pages are already catalogued |
 | `delete_visual_note(note_id)` | Delete a note |
+
+## Games and page numbers
+
+Most games come as several PDFs: a core book, supplements, adventures. Register a game once, and searches can be limited to its books:
+
+> Register The One Ring 2e: the core rules (core) and Moria (adventure).
+
+Claude calls `register_game`, and from then on `search_pdf(game="the-one-ring-2e", ...)` searches both books and nothing else. Games are saved to `games.json` (set `PDF_MCP_GAMES_FILE` to change it), which is gitignored like your PDFs and notes.
+
+**Printed page numbers.** A PDF's page 115 is often the book's page 111: covers and front matter come first. Citations need the printed number, so every search result, page, and outline entry gives it alongside the PDF page (`printed_page`, or `printed_start`/`printed_end`). They come from corrections you've recorded, else the numbers built into the PDF, else they're `null`: the server never guesses. Built-in numbers are often missing (Moria has none) or wrong (The One Ring's core book labels page 212 as "10212"), so before citing a book, ask Claude to check it:
+
+> Check the page numbers of The One Ring 2e Core Rules.
+
+`check_page_numbers` reads the numbers printed in each page's header or footer, proposes ranges, and lists pages where the current numbers disagree. Claude can then record the ranges with `set_page_numbers`, e.g. "PDF pages 5–230 are printed 1–226, pages 1–4 and 231–236 have no number". Corrections are kept in `games.json` too.
 
 ## Maps, artwork, and handouts
 
@@ -192,6 +210,7 @@ Set these in the config's `env` section. Relative paths are resolved from the pr
 | `PDF_DIR` | `./pdfs` | Folder the PDFs are read from |
 | `PDF_MCP_INDEX_DIR` | `./.index` | Search index and extracted text. A cache: safe to delete, it's rebuilt |
 | `PDF_MCP_NOTES_FILE` | `./notes/visual_notes.json` | Visual notes. Not a cache: back it up |
+| `PDF_MCP_GAMES_FILE` | `./games.json` | Games and page number corrections. Not a cache: back it up |
 | `PDF_MCP_BACKGROUND_INDEX` | `1` | `0` indexes a book only when it's first searched |
 | `HF_HUB_OFFLINE` | unset | `1` keeps the server from contacting Hugging Face at startup |
 

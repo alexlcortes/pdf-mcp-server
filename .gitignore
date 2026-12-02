@@ -11,3 +11,6 @@ pdfs/*
 
 # Visual notes recorded about your PDFs (your own content, like pdfs/)
 notes/
+
+# Your game library and page number corrections (your own content, like notes/)
+games.json

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP, Image
+from pydantic import BaseModel, Field
 
-from pdf_mcp_server import page_images
+from pdf_mcp_server import outline, page_images, page_numbers
+from pdf_mcp_server.games import DocumentRole, GameDocument, GameLibrary
+from pdf_mcp_server.page_numbers import PageRange
 from pdf_mcp_server.pdf_index import PDFIndex
 from pdf_mcp_server.visual_notes import NoteKind, VisualNote, VisualNotes
+
+logger = logging.getLogger(__name__)
 
 PDF_DIR = Path(os.environ.get("PDF_DIR", "./pdfs")).expanduser().resolve()
 PERSIST_DIR = Path(
@@ -22,9 +28,65 @@ NOTES_FILE = Path(
     os.environ.get("PDF_MCP_NOTES_FILE", "./notes/visual_notes.json")
 ).expanduser().resolve()
 
+# Which PDFs belong to which game, and printed page number corrections: the
+# user's work, like the notes.
+GAMES_FILE = Path(
+    os.environ.get("PDF_MCP_GAMES_FILE", "./games.json")
+).expanduser().resolve()
+
+# get_page_range limits, so one call can't flood the conversation.
+MAX_RANGE_PAGES = 20
+MAX_RANGE_CHARS = 60_000
+
 mcp = FastMCP("pdf-reader")
 _index = PDFIndex(pdf_dir=PDF_DIR, persist_dir=PERSIST_DIR)
 _notes = VisualNotes(NOTES_FILE, _index.get_collection("visual_notes"))
+_library = GameLibrary(GAMES_FILE)
+
+
+def _printed_numbers(document: str) -> list[str | None]:
+    """Printed page number of each PDF page of a document (index 0 = page
+    1), None where unknown."""
+    return page_numbers.printed_numbers(
+        _index.document_path(document), _library.page_numbers(document)
+    )
+
+
+def _printed_lookup(documents: set[str]) -> dict[str, list[str | None]]:
+    """Printed page numbers for several documents. A document whose numbers
+    can't be read is left out, so results are still returned without them."""
+    lookup = {}
+    for document in documents:
+        try:
+            lookup[document] = _printed_numbers(document)
+        except Exception:
+            logger.exception("Couldn't read printed page numbers of %s", document)
+    return lookup
+
+
+def _printed(lookup: dict[str, list[str | None]], document: str, page: int) -> str | None:
+    numbers = lookup.get(document, [])
+    return numbers[page - 1] if 1 <= page <= len(numbers) else None
+
+
+def _resolve_documents(
+    document: str | list[str] | None, game: str | None
+) -> list[str] | None:
+    """The document ids to search: those given, a game's, or None for all."""
+    if game is not None:
+        if document is not None:
+            raise ValueError("Pass document or game, not both.")
+        ids = _library.game(game).document_ids()
+        available = set(_index.list_documents())
+        missing = [d for d in ids if d not in available]
+        if missing:
+            raise ValueError(
+                f"Game '{game}' lists documents that aren't in the PDF folder "
+                f"(renamed or removed?): {', '.join(missing)}. Register the "
+                "game again with the current document ids from list_pdfs."
+            )
+        return ids
+    return [document] if isinstance(document, str) else document
 
 
 @mcp.tool()
@@ -44,6 +106,7 @@ def search_pdf(
     query: str,
     document: str | list[str] | None = None,
     max_results: int = 8,
+    game: str | None = None,
 ) -> dict:
     """Semantically search PDF text for passages relevant to a query: one
     document, several, or every PDF at once, ranked together.
@@ -54,9 +117,13 @@ def search_pdf(
             .pdf), a list of them (e.g. every book for one game), or omit
             to search all PDFs.
         max_results: Maximum number of matching chunks to return (default 8).
+        game: Instead of document, a game id from list_games, to search all
+            of that game's books.
 
-    Returns {"results": [...]}, each with document, page_start, page_end,
-    text, and relevance_score (higher is more relevant). When searching
+    Returns {"results": [...]}, each with document, page_start, page_end
+    (PDF pages), printed_start and printed_end (the page numbers printed in
+    the book, for citations; null when unknown), text, and relevance_score
+    (higher is more relevant). When searching
     several documents, any not indexed yet are listed under still_indexing:
     they're being indexed in the background, so search one by name (which
     indexes it right away, in up to a minute for a long book) or retry
@@ -64,36 +131,340 @@ def search_pdf(
     """
     # Wrapped in one object: a list return is sent as one content block per
     # entry, which some clients concatenate with no separator.
-    doc_ids = [document] if isinstance(document, str) else document
     try:
-        return _index.search(query, doc_ids, max_results=max_results)
+        doc_ids = _resolve_documents(document, game)
+        response = _index.search(query, doc_ids, max_results=max_results)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    lookup = _printed_lookup({hit["document"] for hit in response["results"]})
+    for hit in response["results"]:
+        hit["printed_start"] = _printed(lookup, hit["document"], hit["page_start"])
+        hit["printed_end"] = _printed(lookup, hit["document"], hit["page_end"])
+    return response
+
+
+@mcp.tool()
+def get_pdf_page(document: str, page_number: int) -> str:
+    """Get the raw extracted text of a single page from a PDF. To read
+    several consecutive pages (a section or chapter), use get_page_range.
+
+    Args:
+        document: Document id as returned by list_pdfs.
+        page_number: 1-based PDF page number.
+
+    When the page's printed page number is known, it's given at the end,
+    for citations.
+    """
+    try:
+        text = _index.get_page(document, page_number) + _page_hint(
+            document, page_number
+        )
+        printed = _printed(_printed_lookup({document}), document, page_number)
+        if printed is not None:
+            text += f"\n\n[Printed page number: {printed}]"
+        return text
+    except ValueError as exc:
+        return f"Error: {exc}"
+
+
+def _page_hint(document: str, page_number: int) -> str:
+    """Visual notes recorded for a page, or a pointer to its image when it's
+    mostly pictures; empty otherwise."""
+    notes = _notes.list(document, page_number)
+    if notes:
+        return (
+            "\n\n[Visual notes recorded for this page:\n"
+            + "\n".join(_describe_note(note) for note in notes)
+            + "]"
+        )
+    if _index.is_mostly_visual(document, page_number):
+        return (
+            f"\n\n[Note: page {page_number} has little extractable text, "
+            "so it is probably a map, illustration, portrait, or handout. "
+            "Use get_page_image to look at it.]"
+        )
+    return ""
+
+
+@mcp.tool()
+def get_page_range(document: str, first_page: int, last_page: int) -> dict:
+    """Read consecutive pages of a PDF in one call: a whole section or
+    chapter (find its pages with get_outline), or the pages around a search
+    result.
+
+    Args:
+        document: Document id as returned by list_pdfs.
+        first_page: First PDF page to read (1-based).
+        last_page: Last PDF page to read, at most 20 pages after first_page.
+
+    Returns {"pages": [...]}, each with page (PDF page), printed_page (the
+    number printed in the book, for citations, or null when unknown), and
+    text, which ends with the page's visual notes or a pointer to its image
+    when it's mostly pictures. If the pages hold a lot of text, fewer are
+    returned and next_page says where to continue.
+    """
+    try:
+        if last_page < first_page:
+            raise ValueError("last_page must not be before first_page.")
+        if last_page - first_page + 1 > MAX_RANGE_PAGES:
+            raise ValueError(
+                f"At most {MAX_RANGE_PAGES} pages per call; ask for "
+                f"{first_page}-{first_page + MAX_RANGE_PAGES - 1} first."
+            )
+        _index.get_page(document, last_page)  # validate before reading
+        lookup = _printed_lookup({document})
+        pages: list[dict] = []
+        used = 0
+        for page in range(first_page, last_page + 1):
+            text = _index.get_page(document, page) + _page_hint(document, page)
+            if pages and used + len(text) > MAX_RANGE_CHARS:
+                return {"document": document, "pages": pages, "next_page": page}
+            used += len(text)
+            pages.append(
+                {
+                    "page": page,
+                    "printed_page": _printed(lookup, document, page),
+                    "text": text,
+                }
+            )
+        return {"document": document, "pages": pages}
     except ValueError as exc:
         return {"error": str(exc)}
 
 
 @mcp.tool()
-def get_pdf_page(document: str, page_number: int) -> str:
-    """Get the raw extracted text of a single page from a PDF.
+def get_outline(
+    document: str, max_depth: int = 2, section: str | None = None
+) -> dict:
+    """A PDF's table of contents, from its bookmarks: chapter and section
+    titles with the pages each covers. Use it to find where a topic's rules
+    live, then read them with get_page_range. Section titles also show the
+    book's own terms for things (e.g. "Journey" rather than "travel"), which
+    make better search_pdf queries.
 
     Args:
         document: Document id as returned by list_pdfs.
-        page_number: 1-based page number.
+        max_depth: How many levels to show (default 2: chapters and their
+            sections).
+        section: Optional: show only the first section whose title contains
+            this (ignoring case), with max_depth levels beneath it, e.g.
+            section="Journey", max_depth=3.
+
+    Returns {"entries": [...]} in book order, each with level (1 = top),
+    title, start_page and end_page (PDF pages), and printed_start and
+    printed_end (the numbers printed in the book, or null). end_page is
+    the page before the next section starts, so it may share a page with
+    that section. Some PDFs have no bookmarks; then entries is empty.
     """
     try:
-        text = _index.get_page(document, page_number)
-        notes = _notes.list(document, page_number)
-        if notes:
-            text += "\n\n[Visual notes recorded for this page:\n"
-            text += "\n".join(_describe_note(note) for note in notes) + "]"
-        elif _index.is_mostly_visual(document, page_number):
-            text += (
-                f"\n\n[Note: page {page_number} has little extractable text, "
-                "so it is probably a map, illustration, portrait, or handout. "
-                "Use get_page_image to look at it.]"
-            )
-        return text
+        if max_depth < 1:
+            raise ValueError("max_depth must be at least 1.")
+        entries = outline.read_outline(_index.document_path(document))
+        if not entries:
+            return {
+                "document": document,
+                "entries": [],
+                "note": (
+                    "This PDF has no bookmarks. Look for a contents page with "
+                    "get_pdf_summary or get_page_range, or search with "
+                    "search_pdf."
+                ),
+            }
+        lookup = _printed_lookup({document})
+        return {
+            "document": document,
+            "entries": [
+                {
+                    "level": e.level,
+                    "title": e.title,
+                    "start_page": e.start_page,
+                    "end_page": e.end_page,
+                    "printed_start": _printed(lookup, document, e.start_page),
+                    "printed_end": _printed(lookup, document, e.end_page),
+                }
+                for e in outline.select(entries, max_depth, section)
+            ],
+        }
     except ValueError as exc:
-        return f"Error: {exc}"
+        return {"error": str(exc)}
+
+
+class GameDocumentArg(BaseModel):
+    document: str = Field(description="Document id as returned by list_pdfs.")
+    role: DocumentRole = Field(
+        default="core",
+        description=(
+            "core (rulebooks), supplement, adventure, errata, handout, map, "
+            "or other."
+        ),
+    )
+
+
+@mcp.tool()
+def list_games() -> dict:
+    """List the games registered in the library and the PDFs that make up
+    each one. Pass a game's id as search_pdf's or find_exact_text's game to
+    search all of its books."""
+    available = set(_index.list_documents())
+    return {
+        "games": [
+            {
+                "id": game.id,
+                "title": game.title,
+                "documents": [
+                    {
+                        "document": d.document,
+                        "role": d.role,
+                        "available": d.document in available,
+                    }
+                    for d in game.documents
+                ],
+            }
+            for game in _library.games()
+        ]
+    }
+
+
+@mcp.tool()
+def register_game(
+    game: str, title: str, documents: list[GameDocumentArg]
+) -> dict:
+    """Add a game to the library, or replace its entry: an id, a title, and
+    the PDFs that belong to it, each with its role. Then searches can be
+    limited to the game with search_pdf(game=...).
+
+    Args:
+        game: Short id: lowercase letters and digits separated by hyphens,
+            e.g. "the-one-ring-2e".
+        title: The game's name, e.g. "The One Ring, Second Edition".
+        documents: Every PDF of the game, as {"document": id from
+            list_pdfs, "role": "core" | "supplement" | "adventure" |
+            "errata" | "handout" | "map" | "other"}.
+    """
+    try:
+        available = set(_index.list_documents())
+        unknown = [d.document for d in documents if d.document not in available]
+        if unknown:
+            raise ValueError(
+                f"Unknown document(s): {', '.join(unknown)}. Use the ids from "
+                "list_pdfs."
+            )
+        entry, replaced = _library.register_game(
+            game, title, [GameDocument(d.document, d.role) for d in documents]
+        )
+        return {
+            "game": entry.id,
+            "status": "updated" if replaced else "created",
+            **entry.to_dict(),
+        }
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+class PageRangeArg(BaseModel):
+    first_pdf_page: int
+    last_pdf_page: int
+    first_printed_page: int | None = Field(
+        description=(
+            "Printed number of first_pdf_page; the following pages count up "
+            "from it. null for pages with no printed number (covers, art)."
+        )
+    )
+
+
+@mcp.tool()
+def check_page_numbers(document: str) -> dict:
+    """Compare a PDF's printed page numbers (used for citations) with the
+    page numbers actually printed on its pages, and propose corrections.
+    Run it once per book before citing it: many PDFs have no printed
+    numbers built in, or wrong ones.
+
+    Args:
+        document: Document id as returned by list_pdfs.
+
+    Returns source (where the current numbers come from: "corrections",
+    "built-in", or "none"), the proposed ranges read from the pages'
+    headers and footers (each with how many pages it was read from),
+    outliers (pages whose number disagrees with their neighbours, usually a
+    misreading), and disagreements: pages whose current printed number
+    differs from the proposal. To apply a proposal, check a few of its pages
+    with get_pdf_page, then pass the ranges (without evidence) to
+    set_page_numbers. Pages with no number in their text (art, maps) are
+    covered by the range around them.
+    """
+    try:
+        path = _index.document_path(document)
+        count, builtin = page_numbers.builtin_labels(path)
+        corrections = _library.page_numbers(document)
+        current = _printed_numbers(document)
+        proposal = page_numbers.detect_printed_numbers(_index.get_pages(document))
+        disagreements = []
+        for r in proposal["ranges"]:
+            for page in range(r["first_pdf_page"], r["last_pdf_page"] + 1):
+                expected = str(r["first_printed_page"] + page - r["first_pdf_page"])
+                if current[page - 1] != expected:
+                    disagreements.append(
+                        {
+                            "pdf_page": page,
+                            "current": current[page - 1],
+                            "proposed": expected,
+                        }
+                    )
+        return {
+            "document": document,
+            "pages": count,
+            "source": (
+                "corrections" if corrections else "built-in" if builtin else "none"
+            ),
+            "current_corrections": [r.to_dict() for r in corrections],
+            "proposed_ranges": proposal["ranges"],
+            "outliers": proposal["outliers"],
+            "pages_with_number_in_text": proposal["pages_with_number"],
+            "disagreement_count": len(disagreements),
+            "disagreements": disagreements[:20],
+        }
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def set_page_numbers(document: str, ranges: list[PageRangeArg]) -> dict:
+    """Record a PDF's printed page numbers, replacing earlier corrections.
+    They take precedence over the numbers built into the PDF; pages outside
+    every range keep the built-in number, if any. An empty list removes the
+    corrections. Use check_page_numbers to propose ranges.
+
+    Args:
+        document: Document id as returned by list_pdfs.
+        ranges: Non-overlapping {"first_pdf_page", "last_pdf_page",
+            "first_printed_page"} ranges. E.g. a book whose page 1 is the
+            5th page of the PDF: [{"first_pdf_page": 5, "last_pdf_page":
+            236, "first_printed_page": 1}]; to fix a single wrong page 216:
+            [{"first_pdf_page": 216, "last_pdf_page": 216,
+            "first_printed_page": 212}].
+    """
+    try:
+        count, _ = page_numbers.builtin_labels(_index.document_path(document))
+        validated = page_numbers.validate_ranges(
+            [
+                PageRange(r.first_pdf_page, r.last_pdf_page, r.first_printed_page)
+                for r in ranges
+            ],
+            count,
+        )
+        _library.set_page_numbers(document, validated)
+        current = _printed_numbers(document)
+        return {
+            "document": document,
+            "ranges": [r.to_dict() for r in validated],
+            "check": [
+                {"pdf_page": page, "printed_page": current[page - 1]}
+                for r in validated
+                for page in sorted({r.first_pdf_page, r.last_pdf_page})
+            ],
+        }
+    except ValueError as exc:
+        return {"error": str(exc)}
 
 
 def _describe_note(note: VisualNote) -> str:
@@ -108,6 +479,7 @@ def find_exact_text(
     phrase: str,
     document: str | list[str] | None = None,
     max_results: int = 10,
+    game: str | None = None,
 ) -> dict:
     """Find every occurrence of an exact phrase (e.g. a proper noun: an
     item, faction, or character name) in one PDF, several, or all of them.
@@ -124,19 +496,26 @@ def find_exact_text(
         document: A document id as returned by list_pdfs, a list of them, or
             omit to search all PDFs.
         max_results: Maximum number of occurrences to return (default 10).
+        game: Instead of document, a game id from list_games, to search all
+            of that game's books.
 
-    Returns {"results": [...]} with document, page, and a snippet around
-    each match, taking turns between documents so one book doesn't fill the
+    Returns {"results": [...]} with document, page (PDF page), printed_page
+    (the number printed in the book, or null), and a snippet around each
+    match, taking turns between documents so one book doesn't fill the
     list, and matches_per_document with every document's total count (more
     than the results shown, when there are many). When searching several
     documents, any whose text isn't ready yet are listed under
     still_indexing; search one by name to read it right away.
     """
-    doc_ids = [document] if isinstance(document, str) else document
     try:
-        return _index.keyword_search(phrase, doc_ids, max_results=max_results)
+        doc_ids = _resolve_documents(document, game)
+        response = _index.keyword_search(phrase, doc_ids, max_results=max_results)
     except ValueError as exc:
         return {"error": str(exc)}
+    lookup = _printed_lookup({hit["document"] for hit in response["results"]})
+    for hit in response["results"]:
+        hit["printed_page"] = _printed(lookup, hit["document"], hit["page"])
+    return response
 
 
 @mcp.tool()

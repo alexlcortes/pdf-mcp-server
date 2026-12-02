@@ -859,6 +859,13 @@ class PDFIndex:
     def get_page(self, doc_id: str, page_number: int) -> str:
         return self._get_document(doc_id).page_text(page_number)
 
+    def get_pages(self, doc_id: str) -> list[str]:
+        """Every page's extracted text (index 0 = page 1)."""
+        return list(self._get_document(doc_id).pages)
+
+    def document_path(self, doc_id: str) -> Path:
+        return self._get_document(doc_id).path
+
     def keyword_search(
         self,
         phrase: str,
