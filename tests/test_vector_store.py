@@ -149,7 +149,7 @@ class SharedFileTests(StoreTestCase):
                 stores[worker].replace(
                     where={"doc_id": f"doc{worker}-{batch}"},
                     ids=[f"{worker}-{batch}-{i}" for i in range(5)],
-                    documents=[f"text {worker} {batch} {i}" for i in range(5)],
+                    documents=[f"w{worker} b{batch} i{i}" for i in range(5)],
                     metadatas=[{"doc_id": f"doc{worker}-{batch}"}] * 5,
                 )
 
@@ -161,7 +161,7 @@ class SharedFileTests(StoreTestCase):
 
         reader = self.open().collection("chunks")
         self.assertEqual(reader.count(), 4 * 10 * 5)
-        result = reader.query(query_texts=["text 2 7 3"], n_results=1)
+        result = reader.query(query_texts=["w2 b7 i3"], n_results=1)
         self.assertEqual(result["ids"], [["2-7-3"]])
 
     def test_concurrent_processes(self) -> None:
