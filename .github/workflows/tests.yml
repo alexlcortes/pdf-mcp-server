@@ -10,9 +10,11 @@ permissions:
 
 jobs:
   test:
-    # macOS is the supported platform, and its PyTorch wheels don't pull in
-    # the gigabytes of NVIDIA CUDA packages that Linux ones do.
-    runs-on: macos-latest
+    # Linux runners start promptly; hosted macOS ones often aren't assigned
+    # at all ("job was not acquired"). Nothing tested is macOS-specific, and
+    # pyproject.toml takes PyTorch's CPU-only build on Linux, so the install
+    # skips the gigabytes of CUDA packages.
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:

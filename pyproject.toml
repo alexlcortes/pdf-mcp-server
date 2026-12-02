@@ -10,6 +10,9 @@ dependencies = [
     "pypdf>=5.1.0",
     "numpy>=1.26",
     "sentence-transformers>=3.3.1",
+    # Listed so the Linux CPU-only source below applies (sentence-transformers
+    # needs it anyway).
+    "torch>=2.6",
 ]
 
 [project.scripts]
@@ -21,3 +24,14 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pdf_mcp_server"]
+
+# On Linux, take PyTorch's CPU-only build: the default one pulls in
+# gigabytes of NVIDIA CUDA packages, and embedding runs fine on the CPU.
+# macOS and Windows builds don't include CUDA, so they keep PyPI's.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

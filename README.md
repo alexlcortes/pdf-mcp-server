@@ -213,7 +213,7 @@ Updating from a version that used Chroma: the first start deletes the old index 
 uv run python -m unittest discover -s tests
 ```
 
-The tests build small PDFs of their own, so they don't need your books or the search model. GitHub runs them on every push to `main` and every pull request, on macOS with Python 3.12 and 3.14.
+The tests build small PDFs of their own, so they don't need your books or the search model. GitHub runs them on every push to `main` and every pull request, on Linux with Python 3.12 and 3.14.
 
 ## Known limitations (v1)
 
