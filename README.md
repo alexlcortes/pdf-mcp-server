@@ -11,7 +11,7 @@ Claude can't read large local files directly. This server exposes a small set of
 ## How it works
 
 1. When the server starts, it indexes every PDF in the background, smallest first (a book that's already indexed is skipped in a moment). For each, it extracts text per page (`pdfplumber`, falling back to `pypdf`), cleans up extraction artifacts, and splits it into overlapping chunks.
-2. Each chunk is embedded locally using `sentence-transformers` (`all-MiniLM-L6-v2` — no API key, runs offline) and stored in a persistent [Chroma](https://www.trychroma.com/) vector database (`.index/`), keyed by document + content hash so it only re-indexes when the PDF actually changes. The extracted page text is saved there too (`.index/text/`), so later runs read a book's text back in a moment instead of re-extracting it.
+2. Each chunk is embedded locally using `sentence-transformers` (`all-MiniLM-L6-v2` — no API key, runs offline) and stored in a single SQLite file (`.index/vectors.sqlite3`), keyed by document + content hash so it only re-indexes when the PDF actually changes. Searches score every chunk, which is exact and takes about 30 ms for a shelf of rulebooks. Several copies of the server (from different apps, or two Claude Desktop windows) can use the same index at once: SQLite handles the locking, and each copy picks up the others' changes. The extracted page text is saved there too (`.index/text/`), so later runs read a book's text back in a moment instead of re-extracting it.
 3. Claude calls `search_pdf` with a natural-language query — for one book, a list of books, or all of them at once — gets back the most semantically relevant chunks (with document and page numbers), and uses that to answer your question.
 
 Indexing every book takes a while the first time (about 7 minutes for ~20 rulebooks on an M-series Mac) and again after an update that changes text extraction, but searches don't wait for it: a search across several books returns results from those already indexed and lists the rest under `still_indexing`. Searching a single book by name indexes it right away if needed. To index only on first search instead, set `PDF_MCP_BACKGROUND_INDEX` to `0`.
@@ -204,6 +204,8 @@ uv sync
 ```
 
 Then restart Claude Desktop. If an update changes how text is extracted, the server re-indexes your books in the background on the next start; your visual notes are kept.
+
+Updating from a version that used Chroma: the first start deletes the old index (`.index/chroma.sqlite3` and its folders) and re-embeds your books in the background, about 3 minutes for twenty rulebooks. The extracted text and your visual notes are kept.
 
 ### Running the tests
 

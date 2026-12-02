@@ -184,7 +184,7 @@ class PruneMissingDocumentsTests(unittest.TestCase):
 
 
 class FakeChunks:
-    """In-memory stand-in for the pdf_chunks Chroma collection. query()
+    """In-memory stand-in for the pdf_chunks vector store collection. query()
     ranks chunks by how many query words they contain."""
 
     def __init__(self) -> None:
@@ -211,6 +211,10 @@ class FakeChunks:
     def delete(self, where) -> None:
         for id_ in self.get(where)["ids"]:
             del self.items[id_]
+
+    def replace(self, where, ids, documents, metadatas) -> None:
+        self.delete(where)
+        self.add(ids, documents, metadatas)
 
     def query(self, query_texts, n_results, where=None) -> dict:
         words = set(query_texts[0].lower().split())

@@ -10,7 +10,7 @@ from pdf_mcp_server.page_images import PageLayout, PictureRegion, RenderedImage
 from pdf_mcp_server.visual_notes import VisualNotes
 from test_visual_notes import FakeCollection
 
-# server builds a real PDFIndex (Chroma + embedding model) at import time.
+# server builds a real PDFIndex (vector store + embedding model) at import time.
 with mock.patch("pdf_mcp_server.pdf_index.PDFIndex"):
     from pdf_mcp_server import server
 

@@ -4,7 +4,7 @@ image again.
 
 Notes are the user's work rather than a cache, so a JSON file is the source
 of truth: human-readable, easy to back up, and kept apart from the
-disposable search index. A Chroma collection mirrors it for semantic search
+disposable search index. A vector store collection mirrors it for semantic search
 and is resynced from the file whenever they differ.
 """
 
@@ -101,8 +101,8 @@ def note_id(document: str, page: int, region: list[float] | None) -> str:
 
 
 class VisualNotes:
-    """Visual notes persisted to a JSON file and mirrored into a Chroma
-    collection for semantic search."""
+    """Visual notes persisted to a JSON file and mirrored into a vector
+    store collection for semantic search."""
 
     def __init__(self, notes_file: Path, collection: Any):
         self.notes_file = notes_file

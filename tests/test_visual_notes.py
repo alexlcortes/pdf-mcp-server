@@ -7,7 +7,7 @@ from pdf_mcp_server.visual_notes import VisualNotes, note_id
 
 
 class FakeCollection:
-    """In-memory stand-in for a Chroma collection. query() ranks documents
+    """In-memory stand-in for a vector store collection. query() ranks documents
     by how many query words they contain."""
 
     def __init__(self) -> None:

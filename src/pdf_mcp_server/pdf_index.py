@@ -1,6 +1,6 @@
 """Loads a PDF, splits it into overlapping chunks, and indexes the chunks
-in a local Chroma collection using sentence-transformers embeddings so they
-can be semantically searched.
+in a local vector store (see vector_store) using sentence-transformers
+embeddings so they can be semantically searched.
 """
 
 from __future__ import annotations
@@ -10,19 +10,19 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
-import chromadb
 import pdfplumber
 import pdfplumber.utils
-from chromadb.utils import embedding_functions
 from pypdf import PdfReader
 
 from pdf_mcp_server import page_images
+from pdf_mcp_server.vector_store import SentenceTransformerEmbedder, VectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,7 @@ CHUNK_OVERLAP_CHARS = 120
 # falling back to a sentence break, and then a hard cutoff.
 _BOUNDARY_SEARCH_WINDOW = 150
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
+VECTOR_STORE_FILE = "vectors.sqlite3"
 # Bump whenever extraction or chunking changes, so existing indexes (keyed by
 # PDF content hash) are rebuilt instead of serving chunks from the old logic.
 INDEX_VERSION = "4"
@@ -510,24 +511,45 @@ def _chunk_pages(pages: list[str]) -> list[tuple[int, int, str]]:
     return chunks
 
 
+_UUID_DIR_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def remove_legacy_chroma_files(persist_dir: Path) -> None:
+    """Delete the search index left by earlier versions, which kept it in
+    Chroma: chroma.sqlite3 and its per-collection segment folders. The text
+    cache (text/) is kept, so nothing has to be re-extracted."""
+    legacy_db = persist_dir / "chroma.sqlite3"
+    if not legacy_db.exists():
+        return
+    for child in persist_dir.iterdir():
+        if (
+            child.is_dir()
+            and _UUID_DIR_RE.fullmatch(child.name)
+            and (child / "header.bin").exists()
+        ):
+            shutil.rmtree(child, ignore_errors=True)
+    legacy_db.unlink(missing_ok=True)
+    logger.info("Removed the old Chroma search index from %s", persist_dir)
+
+
 class PDFIndex:
-    """Indexes one or more PDFs for semantic search, backed by a persistent
-    Chroma collection. Documents are lazily parsed, chunked, and embedded on
-    first access, and cached both in memory and on disk (Chroma persistence).
+    """Indexes one or more PDFs for semantic search, backed by a vector
+    store in persist_dir that several server processes can share. Documents
+    are lazily parsed, chunked, and embedded on first access, and cached both
+    in memory and on disk.
     """
 
     def __init__(self, pdf_dir: Path, persist_dir: Path):
         self.pdf_dir = pdf_dir
         self.persist_dir = persist_dir
         self.persist_dir.mkdir(parents=True, exist_ok=True)
+        remove_legacy_chroma_files(persist_dir)
 
-        self._client = chromadb.PersistentClient(path=str(persist_dir))
-        self._embedding_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
-            model_name=EMBEDDING_MODEL_NAME
+        self._store = VectorStore(
+            persist_dir / VECTOR_STORE_FILE,
+            SentenceTransformerEmbedder(EMBEDDING_MODEL_NAME),
         )
-        self._collection = self._client.get_or_create_collection(
-            name="pdf_chunks", embedding_function=self._embedding_fn
-        )
+        self._collection = self._store.collection("pdf_chunks")
         self._init_state(text_dir=persist_dir / "text")
         self.prune_missing_documents()
 
@@ -554,11 +576,9 @@ class PDFIndex:
         self._failed: dict[str, tuple[str, str]] = {}
 
     def get_collection(self, name: str):
-        """Another Chroma collection in this index, using the same embedding
-        model (e.g. for visual notes)."""
-        return self._client.get_or_create_collection(
-            name=name, embedding_function=self._embedding_fn
-        )
+        """Another collection in this index's vector store, using the same
+        embedding model (e.g. for visual notes)."""
+        return self._store.collection(name)
 
     def check_page(self, doc_id: str, page_number: int) -> None:
         """Raise ValueError unless the document exists and has this page.
@@ -679,16 +699,19 @@ class PDFIndex:
 
     def _index_document(self, document: PDFDocument, content_hash: str) -> None:
         doc_id = document.doc_id
-        existing = self._collection.get(where={"doc_id": doc_id})
+        existing = self._collection.get(
+            where={"doc_id": doc_id}, limit=1, include=["metadatas"]
+        )
         if existing["ids"]:
             existing_hash = (existing["metadatas"][0] or {}).get("content_hash")
             if existing_hash == content_hash:
                 return
-            # Content changed: drop stale chunks before re-indexing.
-            self._collection.delete(where={"doc_id": doc_id})
 
         chunks = _chunk_pages(document.pages)
         if not chunks:
+            # Nothing to search; just drop chunks from an earlier version.
+            if existing["ids"]:
+                self._collection.delete(where={"doc_id": doc_id})
             return
 
         ids, texts, metadatas = [], [], []
@@ -703,7 +726,11 @@ class PDFIndex:
                     "page_end": page_end,
                 }
             )
-        self._collection.add(ids=ids, documents=texts, metadatas=metadatas)
+        # Swap the old chunks (if the PDF changed) for the new ones in one
+        # transaction, so another server process never sees half a book.
+        self._collection.replace(
+            where={"doc_id": doc_id}, ids=ids, documents=texts, metadatas=metadatas
+        )
 
     # -- background indexing -----------------------------------------------
 
