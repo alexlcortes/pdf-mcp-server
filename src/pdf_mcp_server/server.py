@@ -9,7 +9,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP, Image
 from pydantic import BaseModel, Field
 
-from pdf_mcp_server import outline, page_images, page_numbers
+from pdf_mcp_server import outline, page_images, page_numbers, topic
 from pdf_mcp_server.games import DocumentRole, GameDocument, GameLibrary
 from pdf_mcp_server.page_numbers import PageRange
 from pdf_mcp_server.pdf_index import PDFIndex
@@ -33,6 +33,9 @@ NOTES_FILE = Path(
 GAMES_FILE = Path(
     os.environ.get("PDF_MCP_GAMES_FILE", "./games.json")
 ).expanduser().resolve()
+
+# gather_topic: how many related pages outside the matched sections to list.
+MAX_RELATED_PAGES = 40
 
 # get_page_range limits, so one call can't flood the conversation.
 MAX_RANGE_PAGES = 20
@@ -285,6 +288,90 @@ def get_outline(
                 for e in outline.select(entries, max_depth, section)
             ],
         }
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def gather_topic(
+    game: str,
+    terms: list[str],
+    queries: list[str] | None = None,
+    max_search_results: int = 10,
+) -> dict:
+    """Map where a topic is covered in one game's books, as the first step
+    of researching it: the sections whose titles name it, and related pages
+    elsewhere. Returns locations and snippets, not full text: then read the
+    sections with get_page_range, and the related pages that matter.
+
+    Args:
+        game: Game id from list_games.
+        terms: The topic's words, in the book's own vocabulary where known,
+            e.g. ["journey", "travel", "fatigue"]. A section matches when a
+            word in its title starts with a term ("journey" matches
+            "Journeys" and "Journey Roles").
+        queries: Optional extra search_pdf queries, e.g. "how far can the
+            company travel in a day". The terms are searched too, both by
+            meaning and as exact text.
+        max_search_results: Results per search query (default 10).
+
+    Returns:
+    - sections: matching outline sections with their PDF and printed page
+      ranges, ancestors (path), subsections, and visual_pages (pages in the
+      section that are mostly pictures, forms, or image tables: view them
+      with get_page_image, their text is incomplete).
+    - headings: subsection titles under the matches: the book's own terms
+      for the topic's parts. Search with them to find more.
+    - related_pages: pages outside those sections that searches found, most
+      corroborated first, each with its section path, printed page, what
+      found it, and a snippet. Up to 40; related_total gives the full count.
+      Index and contents pages are left out (reference_pages_skipped).
+    - still_indexing: books not searchable yet (search results miss them).
+
+    Books without bookmarks contribute no sections, only related pages.
+    """
+    try:
+        documents = _resolve_documents(None, game)
+        pending: set[str] = set()
+
+        def search(query: str, docs: list[str], n: int) -> list[dict]:
+            response = _index.search(query, docs, max_results=n)
+            pending.update(response.get("still_indexing", []))
+            return response["results"]
+
+        def exact(phrase: str, docs: list[str], n: int) -> list[dict]:
+            response = _index.keyword_search(phrase, docs, max_results=n)
+            pending.update(response.get("still_indexing", []))
+            return response["results"]
+
+        result = topic.gather(
+            documents,
+            terms,
+            queries or [],
+            lambda d: outline.read_outline(_index.document_path(d)),
+            search,
+            exact,
+            max_search_results,
+        )
+        lookup = _printed_lookup(set(documents))
+        for section in result["sections"]:
+            doc = section["document"]
+            section["printed_start"] = _printed(lookup, doc, section["start_page"])
+            section["printed_end"] = _printed(lookup, doc, section["end_page"])
+            section["visual_pages"] = [
+                page
+                for page in range(section["start_page"], section["end_page"] + 1)
+                if _index.is_mostly_visual(doc, page)
+            ]
+        related = result["related_pages"]
+        for item in related:
+            item["printed_page"] = _printed(lookup, item["document"], item["page"])
+        result["related_total"] = len(related)
+        result["related_pages"] = related[:MAX_RELATED_PAGES]
+        result["game"] = game
+        if pending:
+            result["still_indexing"] = sorted(pending)
+        return result
     except ValueError as exc:
         return {"error": str(exc)}
 

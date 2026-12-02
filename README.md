@@ -26,6 +26,7 @@ Indexing every book takes a while the first time (about 7 minutes for ~20 rulebo
 | `get_pdf_page(document, page_number)` | Raw extracted text of one page, with its printed page number |
 | `get_page_range(document, first_page, last_page)` | Up to 20 consecutive pages in one call, each with its printed page number |
 | `get_outline(document, max_depth, section)` | The book's bookmarks: chapter and section titles with the pages each covers |
+| `gather_topic(game, terms, queries)` | Where a topic is covered across a game's books: sections whose titles name it (with the book's own terms from their headings), plus related pages elsewhere found by searching, each with printed pages — a map to read from, not the text |
 | `list_games` / `register_game(game, title, documents)` | The games in the library and which PDFs make up each (see [Games and page numbers](#games-and-page-numbers)) |
 | `check_page_numbers(document)` / `set_page_numbers(document, ranges)` | Compare a book's printed page numbers with the numbers on its pages, and record corrections |
 | `get_pdf_summary(document, max_pages)` | Text of the first few pages, for a quick overview |
